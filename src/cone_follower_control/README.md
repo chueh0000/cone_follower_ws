@@ -21,6 +21,7 @@ This node subscribes to the planned centerline and vehicle odometry to compute t
 |---|---|---|
 | `/control_command` | `fs_msgs/msg/ControlCommand` | Actuation commands including steering, throttle, and brake. |
 | `/lookahead_marker` | `visualization_msgs/msg/Marker` | RViz markers for the interpolated target point and the closest point on path. |
+| `/control_debug_markers` | `visualization_msgs/msg/MarkerArray` | Diagnostic RViz overlays: floating 3D status HUD, lookahead circle, target ray, predicted steering arc, curvature window, and path waypoints/endpoints. |
 
 #### Parameters
 
@@ -32,11 +33,12 @@ This node subscribes to the planned centerline and vehicle odometry to compute t
 | `lookahead_max` | `double` | `10.0` | Maximum allowable lookahead distance (meters). |
 | `lookahead_curvature_k`| `double` | `1.5` | Gain for decreasing lookahead distance in sharp turns. |
 | `lookahead_error_k` | `double` | `0.2` | Gain for increasing lookahead distance based on lateral error to smooth recovery. |
+| `curvature_window_dist` | `double` | `8.0` | Arc-length step (meters) between the three sample points used for curvature estimation. |
 | `target_velocity` | `double` | `3.0` | Base target cruise velocity (m/s). |
 | `steering_gain` | `double` | `-1.0` | Final multiplier for the steering command (used for direction correction). |
-| `kp_v` | `double` | `0.15` | Proportional gain for velocity PID control. |
-| `ki_v` | `double` | `0.05` | Integral gain for velocity PID control. |
-| `kd_v` | `double` | `0.05` | Derivative gain for velocity PID control. |
+| `kp_v` | `double` | `0.1` | Proportional gain for velocity PID control. |
+| `ki_v` | `double` | `0.01` | Integral gain for velocity PID control. |
+| `kd_v` | `double` | `0.02` | Derivative gain for velocity PID control. |
 
 ## Algorithm: Adaptive Pure Pursuit
 

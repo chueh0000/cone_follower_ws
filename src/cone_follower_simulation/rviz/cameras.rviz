@@ -13,12 +13,13 @@ Panels:
 Visualization Manager:
   Class: ""
   Displays:
-    - Alpha: 0.5
-      Cell Size: 1
+    - Alpha: 0.3
+      Cell Size: 2
       Class: rviz_default_plugins/Grid
       Color: 160; 160; 160
       Enabled: true
       Name: Grid
+      Plane Cell Count: 80
       Reference Frame: <Fixed Frame>
       Value: true
     - Class: rviz_default_plugins/TF
@@ -29,10 +30,12 @@ Visualization Manager:
       Enabled: true
       Name: Cones
       Topic:
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
         Value: /cone_markers
       Value: true
     - Class: rviz_default_plugins/Path
-      Color: 255; 0; 0
+      Color: 255; 60; 60
       Enabled: true
       Line Style: Lines
       Line Width: 0.1
@@ -42,11 +45,39 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /centerline
       Value: true
-    - Class: rviz_default_plugins/Marker
+    - Angle Tolerance: 0.1
+      Class: rviz_default_plugins/Odometry
+      Covariance:
+        Value: false
       Enabled: true
-      Name: Lookahead Point
+      Keep: 1
+      Name: Vehicle Odom
+      Position Tolerance: 0.1
+      Shape:
+        Color: 0; 170; 255
+        Head Length: 0.5
+        Head Radius: 0.18
+        Shaft Length: 1.4
+        Shaft Radius: 0.08
+        Value: Arrow
       Topic:
-        Value: /lookahead_marker
+        Value: /fsds/testing_only/odom
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Control Debug
+      Namespaces:
+        closest: true
+        curvature_window: true
+        hud: true
+        lookahead_circle: true
+        path_endpoints: true
+        steering_arc: true
+        target: true
+        target_ray: true
+        waypoints: true
+      Topic:
+        Value: /control_debug_markers
       Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true

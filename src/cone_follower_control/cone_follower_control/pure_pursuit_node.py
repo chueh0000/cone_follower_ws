@@ -1,12 +1,13 @@
 import rclpy
+from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 import numpy as np
 import math
 from nav_msgs.msg import Path, Odometry
 from fs_msgs.msg import ControlCommand
-from geometry_msgs.msg import PoseStamped, Point
-from visualization_msgs.msg import Marker
+from geometry_msgs.msg import Point
+from visualization_msgs.msg import Marker, MarkerArray
 
 class PurePursuitNode(Node):
     def __init__(self):
@@ -19,6 +20,7 @@ class PurePursuitNode(Node):
         self.declare_parameter('lookahead_max', 10.0)
         self.declare_parameter('lookahead_curvature_k', 1.5)
         self.declare_parameter('lookahead_error_k', 0.2)
+        self.declare_parameter('curvature_window_dist', 8.0)
         self.declare_parameter('target_velocity', 3.0) 
         self.declare_parameter('steering_gain', -1.0)
         self.declare_parameter('kp_v', 0.1)
@@ -41,6 +43,8 @@ class PurePursuitNode(Node):
         self.prev_speed_error = 0.0
         self.speed_error_integral = 0.0
         self.last_time = self.get_clock().now()
+        self._debug_tick = 0
+        self._last_status = None
         
         # Subscribers
         self.path_sub = self.create_subscription(Path, '/centerline', self.path_callback, qos_profile)
@@ -49,6 +53,7 @@ class PurePursuitNode(Node):
         # Publishers
         self.control_pub = self.create_publisher(ControlCommand, '/control_command', 10)
         self.marker_pub = self.create_publisher(Marker, '/lookahead_marker', 10)
+        self.debug_marker_pub = self.create_publisher(MarkerArray, '/control_debug_markers', 10)
         
         self.timer = self.create_timer(0.02, self.control_loop)
         self.get_logger().info('Pure Pursuit Node has been started.')
@@ -65,11 +70,54 @@ class PurePursuitNode(Node):
         cosy_cosp = 1 - 2 * (q.y * q.y + q.z * q.z)
         return math.atan2(siny_cosp, cosy_cosp)
 
-    def control_loop(self):
-        if self.path is None or self.current_pose is None: return
+    @staticmethod
+    def point_to_segment_dist(px, py, ax, ay, bx, by):
+        abx, aby = bx - ax, by - ay
+        ab_sq = abx * abx + aby * aby
+        if ab_sq <= 1e-12:
+            return math.hypot(px - ax, py - ay)
+        t = max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab_sq))
+        return math.hypot(px - (ax + t * abx), py - (ay + t * aby))
 
-        # 1. Find Closest Point
-        elat, kappa, idx_min = self.calculate_path_metrics()
+    @staticmethod
+    def is_closed_loop(pts):
+        n = len(pts)
+        if n < 6:
+            return False
+        steps = [math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]) for i in range(n - 1)]
+        median_step = float(np.median(steps)) if steps else 0.0
+        if median_step <= 1e-6:
+            return False
+        wrap_dx = pts[0][0] - pts[-1][0]
+        wrap_dy = pts[0][1] - pts[-1][1]
+        wrap_dist = math.hypot(wrap_dx, wrap_dy)
+        if wrap_dist > max(6.0, 2.5 * median_step):
+            return False
+        next_dx = pts[1][0] - pts[0][0]
+        next_dy = pts[1][1] - pts[0][1]
+        return (wrap_dx * next_dx + wrap_dy * next_dy) > 0.0
+
+    def control_loop(self):
+        if self.current_pose is None:
+            return
+
+        if self.path is None or len(self.path.poses) == 0:
+            self.get_logger().warn('No centerline path available.', throttle_duration_sec=2.0)
+            self.publish_debug_markers(
+                status='NO PATH',
+                frame_id='fsds/map',
+                pts=[],
+                closed_loop=False,
+                ld=self.get_parameter('lookahead_min').value,
+            )
+            return
+
+        frame_id = self.path.header.frame_id or 'fsds/map'
+        pts = [(pose.pose.position.x, pose.pose.position.y) for pose in self.path.poses]
+        closed_loop = self.is_closed_loop(pts)
+
+        # 1. Find Closest Forward Point, Lateral Error, and Curvature
+        elat, kappa, idx_start, curv_pts = self.calculate_path_metrics(pts, closed_loop)
 
         # 2. Calculate Adaptive Lookahead Distance
         ld_base = self.K * self.current_vel
@@ -78,16 +126,27 @@ class PurePursuitNode(Node):
         ld = (ld_base / (1.0 + k_c * kappa)) + min(2.0, k_e * elat)
         ld = max(self.get_parameter('lookahead_min').value, min(self.Lmax, ld))
         
-        # 3. Find Target Point with Interpolation
-        target_pt = self.find_interpolated_target(ld, idx_min)
+        # 3. Find Target Point with Exact Circle-Segment Intersection
+        target_pt = self.find_interpolated_target(pts, ld, idx_start, closed_loop)
         if target_pt is None:
-            # self.get_logger().warn('No target point found')
+            self.get_logger().warn(
+                f'No lookahead target found (idx={idx_start}/{len(pts)}, loop={closed_loop}, ld={ld:.2f}m)',
+                throttle_duration_sec=1.0
+            )
+            self.publish_debug_markers(
+                status='NO TARGET',
+                frame_id=frame_id,
+                pts=pts,
+                closed_loop=closed_loop,
+                idx_start=idx_start,
+                ld=ld,
+                elat=elat,
+                kappa=kappa,
+                curv_pts=curv_pts,
+            )
             return
 
-        # 4. Visualization
-        self.publish_markers(target_pt[0], target_pt[1], self.path.poses[idx_min].pose.position)
-
-        # 5. Steering Calculation
+        # 4. Steering Calculation
         vx, vy = self.current_pose.position.x, self.current_pose.position.y
         v_yaw = self.get_yaw(self.current_pose.orientation)
         dx, dy = target_pt[0] - vx, target_pt[1] - vy
@@ -101,16 +160,20 @@ class PurePursuitNode(Node):
         actual_ld = max(0.1, actual_ld) # Prevent div by zero
         
         steering_angle = math.atan2(2.0 * self.L * target_y_v, actual_ld**2)
+        clamped_steer_rad = max(-0.52, min(0.52, steering_angle))
         normalized_steering = max(-1.0, min(1.0, (steering_angle / 0.52) * self.get_parameter('steering_gain').value))
         
-        # 6. Speed Control (PID)
+        # 5. Speed Control (PID)
         current_time = self.get_clock().now()
         if self.last_time is None:
             self.last_time = current_time
             return
 
         dt = (current_time - self.last_time).nanoseconds / 1e9
-        if dt <= 0.0: dt = 0.02
+        if dt <= 0.0:
+            dt = 0.02
+        else:
+            dt = min(dt, 0.2)
         
         v_limit = self.get_parameter('target_velocity').value / (1.0 + 5.0 * kappa)
         speed_error = v_limit - self.current_vel
@@ -148,100 +211,370 @@ class PurePursuitNode(Node):
         self.prev_speed_error = speed_error
         self.last_time = current_time
         
-        self.get_logger().info(f"CTRL: Steer: {control_msg.steering:.2f} | Thr: {control_msg.throttle:.2f} | Brk: {control_msg.brake:.2f} | Vel: {self.current_vel:.2f} | Vlim: {v_limit:.2f} | Kap: {kappa:.2f}", throttle_duration_sec=0.5)
+        self.get_logger().info(
+            f"CTRL: Steer: {control_msg.steering:.2f} | Thr: {control_msg.throttle:.2f} | Brk: {control_msg.brake:.2f} | Vel: {self.current_vel:.2f} | Vlim: {v_limit:.2f} | Kap: {kappa:.3f}",
+            throttle_duration_sec=0.5
+        )
         
         self.control_pub.publish(control_msg)
 
-    def calculate_path_metrics(self):
-        vx, vy = self.current_pose.position.x, self.current_pose.position.y
-        idx_min = 0
-        min_dist = float('inf')
-        
-        for i, pose in enumerate(self.path.poses):
-            p = pose.pose.position
-            dist = math.sqrt((p.x - vx)**2 + (p.y - vy)**2)
-            if dist < min_dist:
-                min_dist = dist
-                idx_min = i
-        
-        kappa = 0.0
-        # Increased window for more robust curvature estimation
-        window = 10
-        if idx_min < len(self.path.poses) - (2 * window):
-            p1 = self.path.poses[idx_min].pose.position
-            p2 = self.path.poses[idx_min + window].pose.position
-            p3 = self.path.poses[idx_min + 2 * window].pose.position
-            
-            t1 = math.atan2(p2.y - p1.y, p2.x - p1.x)
-            t2 = math.atan2(p3.y - p2.y, p3.x - p2.x)
-            
-            angle_diff = (t2 - t1 + math.pi) % (2 * math.pi) - math.pi
-            
-            # Distance between midpoints of the two segments
-            d1 = math.sqrt((p2.x - p1.x)**2 + (p2.y - p1.y)**2)
-            d2 = math.sqrt((p3.x - p2.x)**2 + (p3.y - p2.y)**2)
-            ds = (d1 + d2) / 2.0
-            
-            if ds > 0.1:
-                kappa = abs(angle_diff) / ds
-            
-        return min_dist, kappa, idx_min
+        # 6. Visualization
+        status = 'BRAKING' if control_msg.brake > 0.0 else 'ACTIVE'
+        self.publish_markers(target_pt[0], target_pt[1], self.path.poses[idx_start].pose.position, frame_id)
+        self.publish_debug_markers(
+            status=status,
+            frame_id=frame_id,
+            pts=pts,
+            closed_loop=closed_loop,
+            idx_start=idx_start,
+            ld=ld,
+            actual_ld=actual_ld,
+            elat=elat,
+            kappa=kappa,
+            v_limit=v_limit,
+            target_pt=target_pt,
+            clamped_steer_rad=clamped_steer_rad,
+            control_msg=control_msg,
+            curv_pts=curv_pts,
+        )
 
-    def find_interpolated_target(self, ld, idx_min):
+    def calculate_path_metrics(self, pts, closed_loop):
         vx, vy = self.current_pose.position.x, self.current_pose.position.y
         v_yaw = self.get_yaw(self.current_pose.orientation)
-        
-        for i in range(idx_min, len(self.path.poses) - 1):
-            p1 = self.path.poses[i].pose.position
-            p2 = self.path.poses[i+1].pose.position
-            
-            d1 = math.sqrt((p1.x - vx)**2 + (p1.y - vy)**2)
-            d2 = math.sqrt((p2.x - vx)**2 + (p2.y - vy)**2)
-            
-            if d1 <= ld <= d2:
-                t = (ld - d1) / (d2 - d1) if (d2 != d1) else 0.0
-                tx = p1.x + t * (p2.x - p1.x)
-                ty = p1.y + t * (p2.y - p1.y)
-                
-                # Check if in front
-                if ((tx - vx) * math.cos(v_yaw) + (ty - vy) * math.sin(v_yaw)) > 0:
-                    return (tx, ty)
-        
-        # Fallback to point closest to lookahead distance in front
+        cos_yaw = math.cos(v_yaw)
+        sin_yaw = math.sin(v_yaw)
+        n = len(pts)
+
+        # Select closest waypoint strictly ahead of the vehicle to prevent
+        # picking the tail index behind the car on closed-loop tracks.
+        idx_forward = -1
+        min_forward_dist = float('inf')
+        idx_any = 0
+        min_any_dist = float('inf')
+
+        for i, (px, py) in enumerate(pts):
+            dx, dy = px - vx, py - vy
+            dist = math.hypot(dx, dy)
+            if dist < min_any_dist:
+                min_any_dist = dist
+                idx_any = i
+            lx = dx * cos_yaw + dy * sin_yaw
+            if lx > 0.0 and dist < min_forward_dist:
+                min_forward_dist = dist
+                idx_forward = i
+
+        idx_start = idx_forward if idx_forward != -1 else idx_any
+
+        # Compute true lateral error as minimum distance to any path segment
+        elat = min_any_dist
+        if n >= 2:
+            seg_count = n if closed_loop else n - 1
+            best_seg_dist = float('inf')
+            for i in range(seg_count):
+                ax, ay = pts[i]
+                bx, by = pts[(i + 1) % n]
+                d = self.point_to_segment_dist(vx, vy, ax, ay, bx, by)
+                if d < best_seg_dist:
+                    best_seg_dist = d
+            elat = best_seg_dist
+
+        # Distance-based curvature estimation so kappa stays consistent across waypoint spacings
+        kappa = 0.0
+        curv_pts = None
+        win_dist = float(self.get_parameter('curvature_window_dist').value)
+        if n >= 3 and win_dist > 0.1:
+            p1 = pts[idx_start]
+            p2 = None
+            p3 = None
+            arc_s = 0.0
+            curr = idx_start
+            max_steps = n if closed_loop else (n - 1 - idx_start)
+            for _ in range(max_steps):
+                nxt = (curr + 1) % n
+                arc_s += math.hypot(pts[nxt][0] - pts[curr][0], pts[nxt][1] - pts[curr][1])
+                curr = nxt
+                if p2 is None and arc_s >= win_dist:
+                    p2 = pts[curr]
+                if p3 is None and arc_s >= 2.0 * win_dist:
+                    p3 = pts[curr]
+                    break
+
+            if p2 is not None and p3 is not None:
+                curv_pts = (p1, p2, p3)
+                t1 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+                t2 = math.atan2(p3[1] - p2[1], p3[0] - p2[0])
+                angle_diff = (t2 - t1 + math.pi) % (2 * math.pi) - math.pi
+                d1 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                d2 = math.hypot(p3[0] - p2[0], p3[1] - p2[1])
+                ds = (d1 + d2) / 2.0
+                if ds > 0.1:
+                    kappa = abs(angle_diff) / ds
+
+        return elat, kappa, idx_start, curv_pts
+
+    def find_interpolated_target(self, pts, ld, idx_start, closed_loop):
+        vx, vy = self.current_pose.position.x, self.current_pose.position.y
+        v_yaw = self.get_yaw(self.current_pose.orientation)
+        cos_yaw = math.cos(v_yaw)
+        sin_yaw = math.sin(v_yaw)
+        n = len(pts)
+
+        if n == 0:
+            return None
+        if n == 1:
+            dx, dy = pts[0][0] - vx, pts[0][1] - vy
+            return pts[0] if (dx * cos_yaw + dy * sin_yaw) > 0.0 else None
+
+        # Build ordered forward segments, starting with the segment straddling the car
+        segments = []
+        if closed_loop:
+            segments.append(((idx_start - 1) % n, idx_start))
+            for k in range(n - 1):
+                i1 = (idx_start + k) % n
+                i2 = (idx_start + k + 1) % n
+                segments.append((i1, i2))
+        else:
+            if idx_start > 0:
+                segments.append((idx_start - 1, idx_start))
+            for i in range(idx_start, n - 1):
+                segments.append((i, i + 1))
+
+        # Exact circle-segment intersection at radius ld in front of the vehicle
+        for i1, i2 in segments:
+            p1x, p1y = pts[i1]
+            p2x, p2y = pts[i2]
+            fx, fy = p1x - vx, p1y - vy
+            dx, dy = p2x - p1x, p2y - p1y
+            a = dx * dx + dy * dy
+            if a <= 1e-12:
+                continue
+            b = 2.0 * (fx * dx + fy * dy)
+            c = fx * fx + fy * fy - ld * ld
+            disc = b * b - 4.0 * a * c
+            if disc < 0.0:
+                continue
+            sqrt_disc = math.sqrt(disc)
+            # Check forward exit root first, then entry root
+            for t in ((-b + sqrt_disc) / (2.0 * a), (-b - sqrt_disc) / (2.0 * a)):
+                if 0.0 <= t <= 1.0:
+                    tx = p1x + t * dx
+                    ty = p1y + t * dy
+                    if ((tx - vx) * cos_yaw + (ty - vy) * sin_yaw) > 0.0:
+                        return (tx, ty)
+
+        # Fallback: point in front of the vehicle closest to lookahead distance ld
         best_pt = None
         min_diff = float('inf')
-        for i in range(idx_min, len(self.path.poses)):
-            p = self.path.poses[i].pose.position
-            dx, dy = p.x - vx, p.y - vy
-            if (dx * math.cos(v_yaw) + dy * math.sin(v_yaw)) > 0:
-                dist = math.sqrt(dx**2 + dy**2)
-                diff = abs(dist - ld)
+        order = [(idx_start + k) % n for k in range(n)] if closed_loop else list(range(idx_start, n))
+        for i in order:
+            px, py = pts[i]
+            dx, dy = px - vx, py - vy
+            if (dx * cos_yaw + dy * sin_yaw) > 0.0:
+                diff = abs(math.hypot(dx, dy) - ld)
                 if diff < min_diff:
                     min_diff = diff
-                    best_pt = (p.x, p.y)
-        
+                    best_pt = (px, py)
+
         return best_pt
 
-    def publish_markers(self, tx, ty, cp):
+    def publish_markers(self, tx, ty, cp, frame_id='fsds/map'):
         now = self.get_clock().now().to_msg()
+        lifetime = Duration(seconds=0.5).to_msg()
         
         # Target Point (Green)
         m1 = Marker()
-        m1.header.frame_id, m1.header.stamp, m1.ns, m1.id = 'fsds/map', now, 'target', 0
+        m1.header.frame_id, m1.header.stamp, m1.ns, m1.id = frame_id, now, 'target', 0
         m1.type, m1.action = Marker.SPHERE, Marker.ADD
-        m1.pose.position.x, m1.pose.position.y, m1.pose.position.z = tx, ty, 1.0 # Higher Z
+        m1.lifetime = lifetime
+        m1.pose.position.x, m1.pose.position.y, m1.pose.position.z = tx, ty, 1.0
         m1.scale.x = m1.scale.y = m1.scale.z = 0.6
         m1.color.g, m1.color.a = 1.0, 1.0
         self.marker_pub.publish(m1)
         
         # Closest Point (Yellow)
         m2 = Marker()
-        m2.header.frame_id, m2.header.stamp, m2.ns, m2.id = 'fsds/map', now, 'closest', 1
+        m2.header.frame_id, m2.header.stamp, m2.ns, m2.id = frame_id, now, 'closest', 1
         m2.type, m2.action = Marker.SPHERE, Marker.ADD
-        m2.pose.position.x, m2.pose.position.y, m2.pose.position.z = cp.x, cp.y, 1.0 # Higher Z
+        m2.lifetime = lifetime
+        m2.pose.position.x, m2.pose.position.y, m2.pose.position.z = cp.x, cp.y, 1.0
         m2.scale.x = m2.scale.y = m2.scale.z = 0.5
         m2.color.r, m2.color.g, m2.color.a = 1.0, 1.0, 1.0
         self.marker_pub.publish(m2)
+
+    def publish_debug_markers(
+        self,
+        status,
+        frame_id,
+        pts,
+        closed_loop,
+        idx_start=0,
+        ld=0.0,
+        actual_ld=0.0,
+        elat=0.0,
+        kappa=0.0,
+        v_limit=0.0,
+        target_pt=None,
+        clamped_steer_rad=0.0,
+        control_msg=None,
+        curv_pts=None,
+    ):
+        # Publish at ~25 Hz normally, and immediately whenever status transitions
+        self._debug_tick += 1
+        if status == self._last_status and (self._debug_tick % 2 != 0):
+            return
+        self._last_status = status
+
+        now = self.get_clock().now().to_msg()
+        lifetime = Duration(seconds=0.5).to_msg()
+        vx, vy = self.current_pose.position.x, self.current_pose.position.y
+        v_yaw = self.get_yaw(self.current_pose.orientation)
+        cos_yaw = math.cos(v_yaw)
+        sin_yaw = math.sin(v_yaw)
+
+        ma = MarkerArray()
+
+        def make_marker(ns, mid, mtype, action=Marker.ADD):
+            m = Marker()
+            m.header.frame_id = frame_id
+            m.header.stamp = now
+            m.ns = ns
+            m.id = mid
+            m.type = mtype
+            m.action = action
+            m.lifetime = lifetime
+            m.pose.orientation.w = 1.0
+            return m
+
+        # 1. Floating 3D Status HUD above the vehicle
+        hud = make_marker('hud', 0, Marker.TEXT_VIEW_FACING)
+        hud.pose.position.x = vx
+        hud.pose.position.y = vy
+        hud.pose.position.z = 2.6
+        hud.scale.z = 0.55
+        mode_tag = 'LOOP' if closed_loop else 'OPEN'
+        if control_msg is not None:
+            hud.text = (
+                f'[{status}] idx:{idx_start}/{len(pts)} ({mode_tag})\n'
+                f'v:{self.current_vel:.2f}/{v_limit:.2f} m/s  thr:{control_msg.throttle:.2f} brk:{control_msg.brake:.2f} str:{control_msg.steering:+.2f}\n'
+                f'ld:{ld:.1f}m  elat:{elat:.2f}m  kap:{kappa:.3f}'
+            )
+        else:
+            hud.text = (
+                f'[{status}] idx:{idx_start}/{len(pts)} ({mode_tag})\n'
+                f'v:{self.current_vel:.2f} m/s  ld:{ld:.1f}m  elat:{elat:.2f}m'
+            )
+
+        if status == 'ACTIVE':
+            hud.color.r, hud.color.g, hud.color.b, hud.color.a = 0.3, 1.0, 0.4, 1.0
+        elif status == 'BRAKING':
+            hud.color.r, hud.color.g, hud.color.b, hud.color.a = 1.0, 0.7, 0.1, 1.0
+        else:
+            hud.color.r, hud.color.g, hud.color.b, hud.color.a = 1.0, 0.2, 0.2, 1.0
+        ma.markers.append(hud)
+
+        # 2. Adaptive Lookahead Circle around the vehicle
+        circle = make_marker('lookahead_circle', 1, Marker.LINE_STRIP)
+        circle.scale.x = 0.08
+        circle.color.r, circle.color.g, circle.color.b, circle.color.a = 0.0, 0.85, 1.0, 0.65
+        steps = 48
+        for i in range(steps + 1):
+            ang = 2.0 * math.pi * i / steps
+            circle.points.append(Point(x=vx + ld * math.cos(ang), y=vy + ld * math.sin(ang), z=0.15))
+        ma.markers.append(circle)
+
+        # 3. Target Ray, Predicted Bicycle Steering Arc, and Target Sphere
+        if target_pt is not None:
+            ray = make_marker('target_ray', 2, Marker.LINE_STRIP)
+            ray.scale.x = 0.08
+            ray.color.r, ray.color.g, ray.color.b, ray.color.a = 0.2, 1.0, 0.2, 0.85
+            ray.points.append(Point(x=vx, y=vy, z=0.45))
+            ray.points.append(Point(x=float(target_pt[0]), y=float(target_pt[1]), z=0.45))
+            ma.markers.append(ray)
+
+            arc = make_marker('steering_arc', 3, Marker.LINE_STRIP)
+            arc.scale.x = 0.12
+            arc.color.r, arc.color.g, arc.color.b, arc.color.a = 1.0, 0.2, 0.9, 0.95
+            arc_len = max(1.0, actual_ld)
+            arc_samples = 24
+            if abs(clamped_steer_rad) < 1e-4:
+                for i in range(arc_samples + 1):
+                    s = arc_len * i / arc_samples
+                    arc.points.append(Point(x=vx + s * cos_yaw, y=vy + s * sin_yaw, z=0.35))
+            else:
+                R = self.L / math.tan(clamped_steer_rad)
+                for i in range(arc_samples + 1):
+                    s = arc_len * i / arc_samples
+                    theta = s / R
+                    xv = R * math.sin(theta)
+                    yv = R * (1.0 - math.cos(theta))
+                    wx = vx + xv * cos_yaw - yv * sin_yaw
+                    wy = vy + xv * sin_yaw + yv * cos_yaw
+                    arc.points.append(Point(x=wx, y=wy, z=0.35))
+            ma.markers.append(arc)
+
+            target_m = make_marker('target', 9, Marker.SPHERE)
+            target_m.pose.position.x = float(target_pt[0])
+            target_m.pose.position.y = float(target_pt[1])
+            target_m.pose.position.z = 0.6
+            target_m.scale.x = target_m.scale.y = target_m.scale.z = 0.6
+            target_m.color.g, target_m.color.a = 1.0, 1.0
+            ma.markers.append(target_m)
+        else:
+            ma.markers.append(make_marker('target_ray', 2, Marker.LINE_STRIP, Marker.DELETE))
+            ma.markers.append(make_marker('steering_arc', 3, Marker.LINE_STRIP, Marker.DELETE))
+            ma.markers.append(make_marker('target', 9, Marker.SPHERE, Marker.DELETE))
+
+        # 4. Path Waypoints, Start/End Endpoints, and Closest Forward Point
+        if pts:
+            wp = make_marker('waypoints', 4, Marker.SPHERE_LIST)
+            wp.scale.x = wp.scale.y = wp.scale.z = 0.22
+            wp.color.r, wp.color.g, wp.color.b, wp.color.a = 1.0, 1.0, 1.0, 0.75
+            wp.points = [Point(x=float(px), y=float(py), z=0.15) for px, py in pts]
+            ma.markers.append(wp)
+
+            start_m = make_marker('path_endpoints', 5, Marker.SPHERE)
+            start_m.pose.position.x, start_m.pose.position.y, start_m.pose.position.z = float(pts[0][0]), float(pts[0][1]), 0.35
+            start_m.scale.x = start_m.scale.y = start_m.scale.z = 0.45
+            start_m.color.r, start_m.color.g, start_m.color.b, start_m.color.a = 0.0, 1.0, 1.0, 0.95
+            ma.markers.append(start_m)
+
+            end_m = make_marker('path_endpoints', 6, Marker.SPHERE)
+            end_m.pose.position.x, end_m.pose.position.y, end_m.pose.position.z = float(pts[-1][0]), float(pts[-1][1]), 0.35
+            end_m.scale.x = end_m.scale.y = end_m.scale.z = 0.45
+            end_m.color.r, end_m.color.g, end_m.color.b, end_m.color.a = 1.0, 0.0, 0.6, 0.95
+            ma.markers.append(end_m)
+
+            closest_m = make_marker('closest', 10, Marker.SPHERE)
+            closest_m.pose.position.x = float(pts[idx_start][0])
+            closest_m.pose.position.y = float(pts[idx_start][1])
+            closest_m.pose.position.z = 0.6
+            closest_m.scale.x = closest_m.scale.y = closest_m.scale.z = 0.5
+            closest_m.color.r, closest_m.color.g, closest_m.color.a = 1.0, 1.0, 1.0
+            ma.markers.append(closest_m)
+        else:
+            ma.markers.append(make_marker('waypoints', 4, Marker.SPHERE_LIST, Marker.DELETE))
+            ma.markers.append(make_marker('path_endpoints', 5, Marker.SPHERE, Marker.DELETE))
+            ma.markers.append(make_marker('path_endpoints', 6, Marker.SPHERE, Marker.DELETE))
+            ma.markers.append(make_marker('closest', 10, Marker.SPHERE, Marker.DELETE))
+
+        # 5. Curvature Estimation Sample Points (p1 -> p2 -> p3)
+        if curv_pts is not None:
+            curv_line = make_marker('curvature_window', 7, Marker.LINE_STRIP)
+            curv_line.scale.x = 0.1
+            curv_line.color.r, curv_line.color.g, curv_line.color.b, curv_line.color.a = 1.0, 0.55, 0.0, 0.9
+            curv_line.points = [Point(x=float(px), y=float(py), z=0.4) for px, py in curv_pts]
+            ma.markers.append(curv_line)
+
+            curv_dots = make_marker('curvature_window', 8, Marker.SPHERE_LIST)
+            curv_dots.scale.x = curv_dots.scale.y = curv_dots.scale.z = 0.35
+            curv_dots.color.r, curv_dots.color.g, curv_dots.color.b, curv_dots.color.a = 1.0, 0.55, 0.0, 1.0
+            curv_dots.points = [Point(x=float(px), y=float(py), z=0.4) for px, py in curv_pts]
+            ma.markers.append(curv_dots)
+        else:
+            ma.markers.append(make_marker('curvature_window', 7, Marker.LINE_STRIP, Marker.DELETE))
+            ma.markers.append(make_marker('curvature_window', 8, Marker.SPHERE_LIST, Marker.DELETE))
+
+        self.debug_marker_pub.publish(ma)
 
 def main(args=None):
     rclpy.init(args=args)
@@ -249,6 +582,6 @@ def main(args=None):
     try: rclpy.spin(node)
     except KeyboardInterrupt: pass
     node.destroy_node()
-    rclpy.shutdown()
+    rclpy.try_shutdown()
 
 if __name__ == '__main__': main()

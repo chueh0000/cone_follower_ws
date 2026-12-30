@@ -39,25 +39,46 @@ Visualization Manager:
       Name: Cones
       Topic:
         Depth: 5
-        Durability Policy: Volatile
+        Durability Policy: Transient Local
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
+        Reliability Policy: Reliable
         Value: /cone_markers
       Value: true
     - Class: rviz_default_plugins/Path
-      Color: 255; 0; 0
+      Color: 255; 60; 60
       Enabled: true
       Line Style: Lines
       Line Width: 0.10000000149011612
       Name: Centerline
       Topic:
         Depth: 5
+        Durability Policy: Transient Local
+        Filter size: 10
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /centerline
+      Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Control Debug
+      Namespaces:
+        closest: true
+        curvature_window: true
+        hud: true
+        lookahead_circle: true
+        path_endpoints: true
+        steering_arc: true
+        target: true
+        target_ray: true
+        waypoints: true
+      Topic:
+        Depth: 5
         Durability Policy: Volatile
         Filter size: 10
         History Policy: Keep Last
-        Reliability Policy: Best Effort
-        Value: /centerline
+        Reliability Policy: Reliable
+        Value: /control_debug_markers
       Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
