@@ -8,9 +8,106 @@ from nav_msgs.msg import Path, Odometry
 from geometry_msgs.msg import PoseStamped
 import math
 
+
+def sort_midpoints_forward(midpoints, vx, vy, v_yaw, max_step_dist=6.5):
+    """
+    Order Delaunay track midpoints starting ahead of the vehicle and walking
+    strictly forward within max_step_dist per step.
+
+    Prevents:
+      1. Walking backwards behind the car when behind-car midpoints are denser.
+      2. Jumping across the map from the far end of an open local map back to
+         retained behind-car midpoints.
+
+    On open tracks (when unvisited behind-car midpoints remain), prepends at
+    most one immediate behind-car anchor midpoint so Pure Pursuit has a valid
+    straddling segment for accurate lateral error estimation.
+    """
+    if not midpoints:
+        return []
+
+    remaining = [np.array(mp, dtype=float) for mp in midpoints]
+    veh_pos = np.array([float(vx), float(vy)], dtype=float)
+    init_dir = np.array([math.cos(v_yaw), math.sin(v_yaw)], dtype=float)
+
+    # 1. Pick closest midpoint strictly ahead of the vehicle (lx > 0)
+    best_start_idx = -1
+    min_start_dist = float('inf')
+    for i, pt in enumerate(remaining):
+        diff = pt - veh_pos
+        lx = float(np.dot(diff, init_dir))
+        dist = float(np.linalg.norm(diff))
+        if lx > 0.0 and dist < min_start_dist:
+            min_start_dist = dist
+            best_start_idx = i
+
+    if best_start_idx == -1:
+        dists = [float(np.linalg.norm(p - veh_pos)) for p in remaining]
+        best_start_idx = int(np.argmin(dists))
+
+    start_pt = remaining.pop(best_start_idx)
+    sorted_midpoints = [start_pt]
+
+    # 2. Direction-aware, bounded-step greedy walk forward
+    current_pt = start_pt
+    dir_vec = init_dir.copy()
+    while remaining:
+        best_idx = -1
+        best_dist = max_step_dist
+        for i, pt in enumerate(remaining):
+            diff = pt - current_pt
+            d = float(np.linalg.norm(diff))
+            if 1e-6 < d <= best_dist:
+                if float(np.dot(diff, dir_vec)) / d > 0.0:
+                    best_dist = d
+                    best_idx = i
+        if best_idx == -1:
+            break
+        next_pt = remaining.pop(best_idx)
+        step_vec = next_pt - current_pt
+        step_norm = float(np.linalg.norm(step_vec))
+        if step_norm > 1e-6:
+            step_unit = step_vec / step_norm
+            # Smooth direction update on short jittery steps; direct update on normal steps
+            if step_norm < 1.5:
+                blended = 0.35 * dir_vec + 0.65 * step_unit
+                b_norm = float(np.linalg.norm(blended))
+                if b_norm > 1e-6:
+                    dir_vec = blended / b_norm
+            else:
+                dir_vec = step_unit
+        sorted_midpoints.append(next_pt)
+        current_pt = next_pt
+
+    # 3. On open tracks, prepend a single behind-car anchor immediately behind start_pt
+    if remaining:
+        anchor_dir = -init_dir
+        if len(sorted_midpoints) >= 2:
+            fwd = sorted_midpoints[1] - sorted_midpoints[0]
+            fnorm = float(np.linalg.norm(fwd))
+            if fnorm > 1e-6:
+                anchor_dir = -fwd / fnorm
+        best_anchor_idx = -1
+        best_anchor_dist = max_step_dist
+        for i, pt in enumerate(remaining):
+            diff = pt - start_pt
+            d = float(np.linalg.norm(diff))
+            if 1e-6 < d <= best_anchor_dist:
+                # Must lie behind start_pt (and not ahead of the car in front of start_pt)
+                if float(np.dot(diff, anchor_dir)) / d > 0.25 and float(np.dot(pt - veh_pos, init_dir)) <= 0.0:
+                    best_anchor_dist = d
+                    best_anchor_idx = i
+        if best_anchor_idx != -1:
+            sorted_midpoints.insert(0, remaining[best_anchor_idx])
+
+    return sorted_midpoints
+
+
 class CenterlineGeneratorNode(Node):
     def __init__(self):
         super().__init__('centerline_generator_node')
+        self.declare_parameter('max_step_dist', 6.5)
+        self.max_step_dist = float(self.get_parameter('max_step_dist').value)
         
         qos_profile = QoSProfile(
             depth=1,
@@ -71,10 +168,13 @@ class CenterlineGeneratorNode(Node):
             points.append([cone.x, cone.y])
             colors.append(cone.color)
         
+        if len(points) < 3:
+            return
+
         points = np.array(points)
         try:
             tri = Delaunay(points)
-        except:
+        except Exception:
             return
 
         midpoints = []
@@ -93,39 +193,12 @@ class CenterlineGeneratorNode(Node):
                 if 1.0 <= dist <= 5.0:
                     midpoints.append((p1 + p2) / 2.0)
         
-        if not midpoints: return
+        if not midpoints:
+            return
 
-        # DYNAMIC RE-SORTING: Always start path from closest point in front of car
-        sorted_midpoints = []
-        remaining_pts = [np.array(mp) for mp in midpoints]
-        
         vx, vy = self.current_pose.position.x, self.current_pose.position.y
         v_yaw = self.get_yaw(self.current_pose.orientation)
-        
-        # Find best starting point (closest in front)
-        best_start_idx = -1
-        min_start_dist = float('inf')
-        for i, pt in enumerate(remaining_pts):
-            dx, dy = pt[0] - vx, pt[1] - vy
-            lx = dx * math.cos(v_yaw) + dy * math.sin(v_yaw)
-            dist = math.sqrt(dx**2 + dy**2)
-            if lx > 0 and dist < min_start_dist:
-                min_start_dist = dist
-                best_start_idx = i
-        
-        if best_start_idx == -1:
-            dists = [np.linalg.norm(p - np.array([vx, vy])) for p in remaining_pts]
-            best_start_idx = np.argmin(dists)
-
-        current_pt = remaining_pts.pop(best_start_idx)
-        sorted_midpoints.append(current_pt)
-
-        # Greedy sort the rest
-        while remaining_pts:
-            distances = [np.linalg.norm(current_pt - p) for p in remaining_pts]
-            nearest_idx = np.argmin(distances)
-            current_pt = remaining_pts.pop(nearest_idx)
-            sorted_midpoints.append(current_pt)
+        sorted_midpoints = sort_midpoints_forward(midpoints, vx, vy, v_yaw, max_step_dist=self.max_step_dist)
         
         # Publish
         path_msg = Path()
@@ -144,9 +217,10 @@ def main(args=None):
     node = CenterlineGeneratorNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt: pass
+    except KeyboardInterrupt:
+        pass
     node.destroy_node()
-    rclpy.shutdown()
+    rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()
