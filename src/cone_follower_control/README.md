@@ -28,12 +28,13 @@ This node subscribes to the planned centerline and vehicle odometry to compute t
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `wheelbase` | `double` | `2.7` | The distance between the front and rear axles of the vehicle (meters). |
-| `lookahead_k` | `double` | `0.5` | Velocity-proportional lookahead gain ($L_d = k \cdot v$). |
-| `lookahead_min` | `double` | `4.0` | Minimum allowable lookahead distance (meters). |
+| `rear_axle_offset` | `double` | `0.70` | Distance behind the odometry frame origin to the Pure Pursuit reference point (meters); prevents inside rear-wheel corner cutting. |
+| `lookahead_k` | `double` | `1.20` | Velocity-proportional lookahead gain ($L_d = k \cdot v$). |
+| `lookahead_min` | `double` | `3.5` | Minimum allowable lookahead distance (meters). |
 | `lookahead_max` | `double` | `10.0` | Maximum allowable lookahead distance (meters). |
 | `lookahead_curvature_k`| `double` | `1.5` | Gain for decreasing lookahead distance in sharp turns. |
 | `lookahead_error_k` | `double` | `0.2` | Gain for increasing lookahead distance based on lateral error to smooth recovery. |
-| `curvature_window_dist` | `double` | `8.0` | Arc-length step (meters) between the three sample points used for curvature estimation. |
+| `curvature_window_dist` | `double` | `6.0` | Arc-length step (meters) between the three sample points used for curvature estimation. |
 | `target_velocity` | `double` | `3.0` | Base target cruise velocity (m/s). |
 | `steering_gain` | `double` | `-1.0` | Final multiplier for the steering command (used for direction correction). |
 | `kp_v` | `double` | `0.1` | Proportional gain for velocity PID control. |

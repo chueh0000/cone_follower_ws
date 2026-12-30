@@ -15,12 +15,13 @@ class PurePursuitNode(Node):
         
         # Parameters
         self.declare_parameter('wheelbase', 2.7)
-        self.declare_parameter('lookahead_k', 0.5)
-        self.declare_parameter('lookahead_min', 4.0)
+        self.declare_parameter('rear_axle_offset', 0.70)
+        self.declare_parameter('lookahead_k', 1.20)
+        self.declare_parameter('lookahead_min', 3.5)
         self.declare_parameter('lookahead_max', 10.0)
         self.declare_parameter('lookahead_curvature_k', 1.5)
         self.declare_parameter('lookahead_error_k', 0.2)
-        self.declare_parameter('curvature_window_dist', 8.0)
+        self.declare_parameter('curvature_window_dist', 6.0)
         self.declare_parameter('target_velocity', 3.0) 
         self.declare_parameter('steering_gain', -1.0)
         self.declare_parameter('kp_v', 0.1)
@@ -28,6 +29,7 @@ class PurePursuitNode(Node):
         self.declare_parameter('kd_v', 0.02)
         
         self.L = self.get_parameter('wheelbase').value
+        self.rear_axle_offset = float(self.get_parameter('rear_axle_offset').value)
         self.K = self.get_parameter('lookahead_k').value
         self.Lmax = self.get_parameter('lookahead_max').value
         
@@ -69,6 +71,15 @@ class PurePursuitNode(Node):
         siny_cosp = 2 * (q.w * q.z + q.x * q.y)
         cosy_cosp = 1 - 2 * (q.y * q.y + q.z * q.z)
         return math.atan2(siny_cosp, cosy_cosp)
+
+    def get_reference_pose(self):
+        """Return (rx, ry, v_yaw) shifted rearwards by rear_axle_offset along heading."""
+        vx, vy = self.current_pose.position.x, self.current_pose.position.y
+        v_yaw = self.get_yaw(self.current_pose.orientation)
+        offset = float(self.get_parameter('rear_axle_offset').value)
+        rx = vx - offset * math.cos(v_yaw)
+        ry = vy - offset * math.sin(v_yaw)
+        return rx, ry, v_yaw
 
     @staticmethod
     def point_to_segment_dist(px, py, ax, ay, bx, by):
@@ -116,7 +127,7 @@ class PurePursuitNode(Node):
         pts = [(pose.pose.position.x, pose.pose.position.y) for pose in self.path.poses]
         closed_loop = self.is_closed_loop(pts)
 
-        # 1. Find Closest Forward Point, Lateral Error, and Curvature
+        # 1. Find Closest Forward Point, Lateral Error, and Curvature (from rear-axle reference)
         elat, kappa, idx_start, curv_pts = self.calculate_path_metrics(pts, closed_loop)
 
         # 2. Calculate Adaptive Lookahead Distance
@@ -146,10 +157,9 @@ class PurePursuitNode(Node):
             )
             return
 
-        # 4. Steering Calculation
-        vx, vy = self.current_pose.position.x, self.current_pose.position.y
-        v_yaw = self.get_yaw(self.current_pose.orientation)
-        dx, dy = target_pt[0] - vx, target_pt[1] - vy
+        # 4. Steering Calculation (referenced at rear axle to prevent inside rear-wheel cutting)
+        rx, ry, v_yaw = self.get_reference_pose()
+        dx, dy = target_pt[0] - rx, target_pt[1] - ry
         
         # Transform to local vehicle frame
         target_x_v = dx * math.cos(v_yaw) + dy * math.sin(v_yaw)
@@ -239,13 +249,12 @@ class PurePursuitNode(Node):
         )
 
     def calculate_path_metrics(self, pts, closed_loop):
-        vx, vy = self.current_pose.position.x, self.current_pose.position.y
-        v_yaw = self.get_yaw(self.current_pose.orientation)
+        vx, vy, v_yaw = self.get_reference_pose()
         cos_yaw = math.cos(v_yaw)
         sin_yaw = math.sin(v_yaw)
         n = len(pts)
 
-        # Select closest waypoint strictly ahead of the vehicle to prevent
+        # Select closest waypoint strictly ahead of the rear-axle reference to prevent
         # picking the tail index behind the car on closed-loop tracks.
         idx_forward = -1
         min_forward_dist = float('inf')
@@ -299,6 +308,10 @@ class PurePursuitNode(Node):
                     p3 = pts[curr]
                     break
 
+            # On shorter open camera paths, fall back to the farthest visible point if >= 1.5m beyond p2
+            if p2 is not None and p3 is None and math.hypot(pts[curr][0] - p2[0], pts[curr][1] - p2[1]) >= 1.5:
+                p3 = pts[curr]
+
             if p2 is not None and p3 is not None:
                 curv_pts = (p1, p2, p3)
                 t1 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
@@ -313,8 +326,7 @@ class PurePursuitNode(Node):
         return elat, kappa, idx_start, curv_pts
 
     def find_interpolated_target(self, pts, ld, idx_start, closed_loop):
-        vx, vy = self.current_pose.position.x, self.current_pose.position.y
-        v_yaw = self.get_yaw(self.current_pose.orientation)
+        vx, vy, v_yaw = self.get_reference_pose()
         cos_yaw = math.cos(v_yaw)
         sin_yaw = math.sin(v_yaw)
         n = len(pts)
@@ -427,7 +439,7 @@ class PurePursuitNode(Node):
         now = self.get_clock().now().to_msg()
         lifetime = Duration(seconds=0.5).to_msg()
         vx, vy = self.current_pose.position.x, self.current_pose.position.y
-        v_yaw = self.get_yaw(self.current_pose.orientation)
+        rx, ry, v_yaw = self.get_reference_pose()
         cos_yaw = math.cos(v_yaw)
         sin_yaw = math.sin(v_yaw)
 
@@ -472,14 +484,14 @@ class PurePursuitNode(Node):
             hud.color.r, hud.color.g, hud.color.b, hud.color.a = 1.0, 0.2, 0.2, 1.0
         ma.markers.append(hud)
 
-        # 2. Adaptive Lookahead Circle around the vehicle
+        # 2. Adaptive Lookahead Circle around the rear-axle reference point
         circle = make_marker('lookahead_circle', 1, Marker.LINE_STRIP)
         circle.scale.x = 0.08
         circle.color.r, circle.color.g, circle.color.b, circle.color.a = 0.0, 0.85, 1.0, 0.65
         steps = 48
         for i in range(steps + 1):
             ang = 2.0 * math.pi * i / steps
-            circle.points.append(Point(x=vx + ld * math.cos(ang), y=vy + ld * math.sin(ang), z=0.15))
+            circle.points.append(Point(x=rx + ld * math.cos(ang), y=ry + ld * math.sin(ang), z=0.15))
         ma.markers.append(circle)
 
         # 3. Target Ray, Predicted Bicycle Steering Arc, and Target Sphere
@@ -487,7 +499,7 @@ class PurePursuitNode(Node):
             ray = make_marker('target_ray', 2, Marker.LINE_STRIP)
             ray.scale.x = 0.08
             ray.color.r, ray.color.g, ray.color.b, ray.color.a = 0.2, 1.0, 0.2, 0.85
-            ray.points.append(Point(x=vx, y=vy, z=0.45))
+            ray.points.append(Point(x=rx, y=ry, z=0.45))
             ray.points.append(Point(x=float(target_pt[0]), y=float(target_pt[1]), z=0.45))
             ma.markers.append(ray)
 
@@ -499,7 +511,7 @@ class PurePursuitNode(Node):
             if abs(clamped_steer_rad) < 1e-4:
                 for i in range(arc_samples + 1):
                     s = arc_len * i / arc_samples
-                    arc.points.append(Point(x=vx + s * cos_yaw, y=vy + s * sin_yaw, z=0.35))
+                    arc.points.append(Point(x=rx + s * cos_yaw, y=ry + s * sin_yaw, z=0.35))
             else:
                 R = self.L / math.tan(clamped_steer_rad)
                 for i in range(arc_samples + 1):
@@ -507,8 +519,8 @@ class PurePursuitNode(Node):
                     theta = s / R
                     xv = R * math.sin(theta)
                     yv = R * (1.0 - math.cos(theta))
-                    wx = vx + xv * cos_yaw - yv * sin_yaw
-                    wy = vy + xv * sin_yaw + yv * cos_yaw
+                    wx = rx + xv * cos_yaw - yv * sin_yaw
+                    wy = ry + xv * sin_yaw + yv * cos_yaw
                     arc.points.append(Point(x=wx, y=wy, z=0.35))
             ma.markers.append(arc)
 
