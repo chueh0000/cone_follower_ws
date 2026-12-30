@@ -37,9 +37,11 @@ This node subscribes to the planned centerline and vehicle odometry to compute t
 | `curvature_window_dist` | `double` | `6.0` | Arc-length step (meters) between the three sample points used for curvature estimation. |
 | `target_velocity` | `double` | `3.0` | Base target cruise velocity (m/s). |
 | `steering_gain` | `double` | `-1.0` | Final multiplier for the steering command (used for direction correction). |
-| `kp_v` | `double` | `0.1` | Proportional gain for velocity PID control. |
-| `ki_v` | `double` | `0.01` | Integral gain for velocity PID control. |
-| `kd_v` | `double` | `0.02` | Derivative gain for velocity PID control. |
+| `kp_v` | `double` | `0.25` | Proportional gain for velocity PID control. |
+| `ki_v` | `double` | `0.05` | Integral gain for velocity PID control. |
+| `kd_v` | `double` | `0.01` | Derivative-on-measurement gain (damps filtered acceleration without setpoint kick). |
+| `max_throttle` | `double` | `0.5` | Upper clamp on throttle output for smooth acceleration. |
+| `brake_deadband` | `double` | `0.15` | Overspeed coasting band (m/s) above `v_limit` before active braking engages. |
 
 ## Algorithm: Adaptive Pure Pursuit
 
@@ -54,12 +56,12 @@ $$L_d = \max\left(L_{min}, \min\left(L_{max}, \frac{K \cdot V}{1 + k_c \cdot \ka
 - **Error Compensation ($k_e$):** Increases $L_d$ when the vehicle is far from the path to ensure a smooth, non-oscillatory approach back to the centerline.
 
 ### 2. Curvature Estimation
-Path curvature ($\kappa$) is estimated using a robust window-based method that calculates the angular change over a smoothed segment of the path, divided by the arc length ($ds = \Delta \theta / \Delta s$). This value is low-pass filtered to ensure stable speed transitions.
+Path curvature ($\kappa$) is estimated using a robust window-based method that calculates the angular change over a smoothed segment of the path, divided by the arc length ($ds = \Delta \theta / \Delta s$). On shorter visible camera horizons, the chord scales down gracefully (down to 4 m) and is asymmetrically filtered (fast attack on corner entry, smooth decay on exit/dropouts) to ensure stable speed transitions.
 
 ### 3. Longitudinal Control
 The target speed is automatically reduced in high-curvature sections:
-$$V_{limit} = \frac{V_{target}}{1 + 2.0 \cdot \kappa}$$
-A PID controller then maps the velocity error to throttle and brake commands for the simulator to eliminate steady-state error and improve acceleration smoothness.
+$$V_{limit} = \frac{V_{target}}{1 + 5.0 \cdot \kappa}$$
+A derivative-on-measurement PID controller maps velocity error to continuous throttle and brake commands (never commanding throttle above $V_{limit}$ and applying fail-safe braking if the lookahead target is lost).
 
 ## TODOs
 - [x] **PID Speed Control:** Replace the current P-controller with a full PID (Proportional-Integral-Derivative) loop to eliminate steady-state velocity error and improve acceleration smoothness.

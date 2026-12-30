@@ -24,9 +24,11 @@ class PurePursuitNode(Node):
         self.declare_parameter('curvature_window_dist', 6.0)
         self.declare_parameter('target_velocity', 3.0) 
         self.declare_parameter('steering_gain', -1.0)
-        self.declare_parameter('kp_v', 0.1)
-        self.declare_parameter('ki_v', 0.01)
-        self.declare_parameter('kd_v', 0.02)
+        self.declare_parameter('kp_v', 0.25)
+        self.declare_parameter('ki_v', 0.05)
+        self.declare_parameter('kd_v', 0.01)
+        self.declare_parameter('max_throttle', 0.5)
+        self.declare_parameter('brake_deadband', 0.15)
         
         self.L = self.get_parameter('wheelbase').value
         self.rear_axle_offset = float(self.get_parameter('rear_axle_offset').value)
@@ -42,7 +44,10 @@ class PurePursuitNode(Node):
         self.path = None
         self.current_pose = None
         self.current_vel = 0.0
-        self.prev_speed_error = 0.0
+        self.prev_vel = None
+        self.filtered_accel = 0.0
+        self.filtered_kappa = 0.0
+        self.last_steering = 0.0
         self.speed_error_integral = 0.0
         self.last_time = self.get_clock().now()
         self._debug_tick = 0
@@ -108,12 +113,128 @@ class PurePursuitNode(Node):
         next_dy = pts[1][1] - pts[0][1]
         return (wrap_dx * next_dx + wrap_dy * next_dy) > 0.0
 
+    @staticmethod
+    def compute_curvature(pts, idx_start, closed_loop, win_dist, min_span=4.0, max_kappa=0.35):
+        """
+        Estimate path curvature kappa (1/m) ahead of idx_start over up to 2 * win_dist.
+        Gracefully scales the chord down on shorter open camera horizons (down to min_span)
+        so blind hairpins do not drop kappa to 0.0. Returns (kappa, (p1, p2, p3)) or (None, None).
+        """
+        n = len(pts)
+        if n < 3 or win_dist <= 0.1:
+            return None, None
+
+        target_span = 2.0 * win_dist
+        samples = [(0.0, pts[idx_start])]
+        arc_s = 0.0
+        curr = idx_start
+        max_steps = n if closed_loop else (n - 1 - idx_start)
+        for _ in range(max_steps):
+            nxt = (curr + 1) % n
+            step = math.hypot(pts[nxt][0] - pts[curr][0], pts[nxt][1] - pts[curr][1])
+            if step <= 1e-6:
+                curr = nxt
+                continue
+            arc_s += step
+            curr = nxt
+            samples.append((arc_s, pts[curr]))
+            if arc_s >= target_span:
+                break
+
+        # On very short open camera horizons, include the immediate behind-car anchor
+        # so we can still measure the turn currently passing under the vehicle.
+        if (len(samples) < 3 or samples[-1][0] < min_span) and not closed_loop and idx_start > 0:
+            prev_pt = pts[idx_start - 1]
+            d_back = math.hypot(pts[idx_start][0] - prev_pt[0], pts[idx_start][1] - prev_pt[1])
+            if d_back > 1e-6:
+                samples = [(0.0, prev_pt)] + [(s + d_back, p) for s, p in samples]
+
+        if len(samples) < 3 or samples[-1][0] < min_span:
+            return None, None
+
+        p1 = samples[0][1]
+        p3 = samples[-1][1]
+        mid_target = 0.5 * samples[-1][0]
+        p2 = min(samples[1:-1], key=lambda item: abs(item[0] - mid_target))[1]
+
+        d1 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+        d2 = math.hypot(p3[0] - p2[0], p3[1] - p2[1])
+        if d1 < 1.0 or d2 < 1.0:
+            return None, None
+
+        t1 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
+        t2 = math.atan2(p3[1] - p2[1], p3[0] - p2[0])
+        angle_diff = (t2 - t1 + math.pi) % (2.0 * math.pi) - math.pi
+        ds = 0.5 * (d1 + d2)
+        kappa = min(max_kappa, abs(angle_diff) / ds)
+        return kappa, (p1, p2, p3)
+
+    @staticmethod
+    def compute_speed_command(
+        v_limit,
+        current_vel,
+        prev_vel,
+        filtered_accel,
+        integral,
+        dt,
+        kp,
+        ki,
+        kd,
+        max_throttle=0.5,
+        brake_deadband=0.15,
+    ):
+        """
+        Compute smooth (throttle, brake, new_integral, new_filtered_accel) using
+        derivative-on-measurement (immune to v_limit step kicks), continuous throttle
+        scaling (no discontinuous step floor), and a hard overspeed invariant
+        (throttle is strictly 0.0 whenever current_vel >= v_limit).
+        """
+        speed_error = v_limit - current_vel
+
+        if prev_vel is not None and dt > 1e-6:
+            raw_accel = (current_vel - prev_vel) / dt
+            new_accel = 0.2 * raw_accel + 0.8 * filtered_accel
+        else:
+            new_accel = filtered_accel
+
+        # Clear positive integral immediately when overspeeding so braking responds promptly
+        if speed_error < -brake_deadband and integral > 0.0:
+            new_integral = 0.0
+        else:
+            new_integral = max(-1.5, min(3.0, integral + speed_error * dt))
+
+        pid_output = (kp * speed_error) + (ki * new_integral) - (kd * new_accel)
+
+        if speed_error < -brake_deadband:
+            throttle = 0.0
+            brake = max(0.0, min(1.0, -pid_output))
+        elif speed_error <= 0.0:
+            # Gentle coasting band [v_limit, v_limit + brake_deadband] avoids brake/throttle chatter
+            throttle = 0.0
+            brake = 0.0
+        else:
+            throttle = max(0.0, min(max_throttle, pid_output))
+            brake = 0.0
+
+        return float(throttle), float(brake), float(new_integral), float(new_accel)
+
     def control_loop(self):
         if self.current_pose is None:
             return
 
+        current_time = self.get_clock().now()
+        if self.last_time is None:
+            self.last_time = current_time
+            self.prev_vel = self.current_vel
+            return
+
+        dt = (current_time - self.last_time).nanoseconds / 1e9
+        dt = 0.02 if dt <= 0.0 else min(dt, 0.2)
+
         if self.path is None or len(self.path.poses) == 0:
             self.get_logger().warn('No centerline path available.', throttle_duration_sec=2.0)
+            self.last_time = current_time
+            self.prev_vel = self.current_vel
             self.publish_debug_markers(
                 status='NO PATH',
                 frame_id='fsds/map',
@@ -128,7 +249,16 @@ class PurePursuitNode(Node):
         closed_loop = self.is_closed_loop(pts)
 
         # 1. Find Closest Forward Point, Lateral Error, and Curvature (from rear-axle reference)
-        elat, kappa, idx_start, curv_pts = self.calculate_path_metrics(pts, closed_loop)
+        elat, raw_kappa, idx_start, curv_pts = self.calculate_path_metrics(pts, closed_loop)
+
+        # Asymmetric curvature filter: react fast on corner entry, decay smoothly on exit / brief dropouts
+        if raw_kappa is None:
+            self.filtered_kappa *= 0.96
+        elif raw_kappa >= self.filtered_kappa:
+            self.filtered_kappa += 0.50 * (raw_kappa - self.filtered_kappa)
+        else:
+            self.filtered_kappa += 0.08 * (raw_kappa - self.filtered_kappa)
+        kappa = self.filtered_kappa
 
         # 2. Calculate Adaptive Lookahead Distance
         ld_base = self.K * self.current_vel
@@ -144,6 +274,16 @@ class PurePursuitNode(Node):
                 f'No lookahead target found (idx={idx_start}/{len(pts)}, loop={closed_loop}, ld={ld:.2f}m)',
                 throttle_duration_sec=1.0
             )
+            # Fail-safe braking: never leave the simulator coasting on stale throttle/steering
+            stop_cmd = ControlCommand()
+            stop_cmd.header.stamp = current_time.to_msg()
+            stop_cmd.steering = float(self.last_steering)
+            stop_cmd.throttle = 0.0
+            stop_cmd.brake = 0.5
+            self.control_pub.publish(stop_cmd)
+            self.speed_error_integral = 0.0
+            self.prev_vel = self.current_vel
+            self.last_time = current_time
             self.publish_debug_markers(
                 status='NO TARGET',
                 frame_id=frame_id,
@@ -153,6 +293,7 @@ class PurePursuitNode(Node):
                 ld=ld,
                 elat=elat,
                 kappa=kappa,
+                control_msg=stop_cmd,
                 curv_pts=curv_pts,
             )
             return
@@ -173,52 +314,30 @@ class PurePursuitNode(Node):
         clamped_steer_rad = max(-0.52, min(0.52, steering_angle))
         normalized_steering = max(-1.0, min(1.0, (steering_angle / 0.52) * self.get_parameter('steering_gain').value))
         
-        # 5. Speed Control (PID)
-        current_time = self.get_clock().now()
-        if self.last_time is None:
-            self.last_time = current_time
-            return
-
-        dt = (current_time - self.last_time).nanoseconds / 1e9
-        if dt <= 0.0:
-            dt = 0.02
-        else:
-            dt = min(dt, 0.2)
-        
+        # 5. Speed Control (Derivative-on-measurement PID, continuous throttle, hard overspeed cap)
         v_limit = self.get_parameter('target_velocity').value / (1.0 + 5.0 * kappa)
-        speed_error = v_limit - self.current_vel
-        
-        # PID Calculation
-        kp = self.get_parameter('kp_v').value
-        ki = self.get_parameter('ki_v').value
-        kd = self.get_parameter('kd_v').value
-        
-        self.speed_error_integral += speed_error * dt
-        # Simple anti-windup: cap the integral term
-        self.speed_error_integral = max(-2.0, min(2.0, self.speed_error_integral))
-        
-        if self.prev_speed_error is None:
-            d_error = 0.0
-        else:
-            d_error = (speed_error - self.prev_speed_error) / dt
-        
-        pid_output = (kp * speed_error) + (ki * self.speed_error_integral) + (kd * d_error)
+        throttle, brake, self.speed_error_integral, self.filtered_accel = self.compute_speed_command(
+            v_limit=v_limit,
+            current_vel=self.current_vel,
+            prev_vel=self.prev_vel,
+            filtered_accel=self.filtered_accel,
+            integral=self.speed_error_integral,
+            dt=dt,
+            kp=float(self.get_parameter('kp_v').value),
+            ki=float(self.get_parameter('ki_v').value),
+            kd=float(self.get_parameter('kd_v').value),
+            max_throttle=float(self.get_parameter('max_throttle').value),
+            brake_deadband=float(self.get_parameter('brake_deadband').value),
+        )
         
         control_msg = ControlCommand()
         control_msg.header.stamp = current_time.to_msg()
-        
-        # Map PID output to throttle and brake
-        if pid_output > 0:
-            control_msg.throttle = min(1.0, 0.25 + pid_output)
-            control_msg.brake = 0.0
-        else:
-            control_msg.throttle = 0.0
-            # Only apply brake if error is significant to prevent jitter
-            control_msg.brake = min(1.0, abs(pid_output)) if speed_error < -0.5 else 0.0
-            
+        control_msg.throttle = throttle
+        control_msg.brake = brake
         control_msg.steering = float(normalized_steering)
         
-        self.prev_speed_error = speed_error
+        self.last_steering = float(normalized_steering)
+        self.prev_vel = self.current_vel
         self.last_time = current_time
         
         self.get_logger().info(
@@ -287,43 +406,11 @@ class PurePursuitNode(Node):
                     best_seg_dist = d
             elat = best_seg_dist
 
-        # Distance-based curvature estimation so kappa stays consistent across waypoint spacings
-        kappa = 0.0
-        curv_pts = None
+        # Distance-based curvature estimation with graceful short-horizon fallback
         win_dist = float(self.get_parameter('curvature_window_dist').value)
-        if n >= 3 and win_dist > 0.1:
-            p1 = pts[idx_start]
-            p2 = None
-            p3 = None
-            arc_s = 0.0
-            curr = idx_start
-            max_steps = n if closed_loop else (n - 1 - idx_start)
-            for _ in range(max_steps):
-                nxt = (curr + 1) % n
-                arc_s += math.hypot(pts[nxt][0] - pts[curr][0], pts[nxt][1] - pts[curr][1])
-                curr = nxt
-                if p2 is None and arc_s >= win_dist:
-                    p2 = pts[curr]
-                if p3 is None and arc_s >= 2.0 * win_dist:
-                    p3 = pts[curr]
-                    break
+        raw_kappa, curv_pts = self.compute_curvature(pts, idx_start, closed_loop, win_dist)
 
-            # On shorter open camera paths, fall back to the farthest visible point if >= 1.5m beyond p2
-            if p2 is not None and p3 is None and math.hypot(pts[curr][0] - p2[0], pts[curr][1] - p2[1]) >= 1.5:
-                p3 = pts[curr]
-
-            if p2 is not None and p3 is not None:
-                curv_pts = (p1, p2, p3)
-                t1 = math.atan2(p2[1] - p1[1], p2[0] - p1[0])
-                t2 = math.atan2(p3[1] - p2[1], p3[0] - p2[0])
-                angle_diff = (t2 - t1 + math.pi) % (2 * math.pi) - math.pi
-                d1 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                d2 = math.hypot(p3[0] - p2[0], p3[1] - p2[1])
-                ds = (d1 + d2) / 2.0
-                if ds > 0.1:
-                    kappa = abs(angle_diff) / ds
-
-        return elat, kappa, idx_start, curv_pts
+        return elat, raw_kappa, idx_start, curv_pts
 
     def find_interpolated_target(self, pts, ld, idx_start, closed_loop):
         vx, vy, v_yaw = self.get_reference_pose()
