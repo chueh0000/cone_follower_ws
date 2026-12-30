@@ -35,6 +35,9 @@ setup: deps
     # Setup Eigen dependency for AirLib
     mkdir -p src/fsds_simulator/AirSim/AirLib/deps
     ln -sfn /usr/include/eigen3 src/fsds_simulator/AirSim/AirLib/deps/eigen3
+    # Patch FSDS bridge depth camera to bypass buggy float roundUp in noisify_depthimage() (+1..+9m depth bias)
+    sed -i 's/noisify_depthimage(manual_decode_depth(img_response))/manual_decode_depth(img_response)/g' \
+        src/fsds_simulator/ros2/src/fsds_ros2_bridge/src/fsds_ros2_bridge_camera.cpp
     # Link settings.json to both locations expected by the simulator and the bridge
     mkdir -p ~/Documents/AirSim
     mkdir -p ~/Formula-Student-Driverless-Simulator
@@ -117,6 +120,10 @@ launch-mock viz="true":
 # Launch simulation stack
 launch-sim viz="true":
     {{ros_env}} ros2 launch cone_follower_simulation fsds_simulation.launch.py use_camera_viz:={{viz}}
+
+# Validate virtual camera perception in shadow mode while driving on ground truth cones
+validate-perception:
+    {{ros_env}} ros2 launch cone_follower_simulation fsds_simulation.launch.py use_camera_viz:=false shadow_perception:=true
 
 # Variables for real-world launch (override via 'just var=value launch-real-world')
 real_viz := "true"

@@ -50,3 +50,33 @@ def test_project_pixel_to_3d():
     assert np.isclose(X2, 1.0)
     assert np.isclose(Y2, 1.0)
     assert np.isclose(Z2, 5.0)
+
+
+def test_extract_depth_roi_filters_zero_depths():
+    depth_map = np.ones((100, 100), dtype=np.float32) * 6.0
+    bbox = [40, 50, 60, 90]
+    depth_map[70:90, 45:55] = 0.0  # Invalid zero pixels in ROI
+    depth = extract_depth_roi(depth_map, bbox, roi_ratio=0.5)
+    assert np.isnan(depth)
+
+    depth_map[80:90, 45:55] = 4.5  # Mix of 0.0 and valid 4.5m
+    depth2 = extract_depth_roi(depth_map, bbox, roi_ratio=0.5)
+    assert np.isclose(depth2, 4.5)
+
+
+def test_project_pixel_to_3d_perspective():
+    # 120 deg HFOV at 1920x1080 -> fx = 960 / tan(60 deg)
+    fx = fy = 960.0 / np.tan(np.radians(60.0))
+    cx, cy = 960.0, 540.0
+
+    # Place a point at 45 deg off-axis horizontally (nx = 1.0, ny = 0.0), planar Z = 5.0, X = 5.0
+    # True Euclidean ray distance R = sqrt(5^2 + 5^2) = 5*sqrt(2)
+    u = cx + fx
+    v = cy
+    ray_dist = 5.0 * np.sqrt(2.0)
+
+    X, Y, Z = project_pixel_to_3d(u, v, ray_dist, fx, fy, cx, cy, is_perspective=True)
+    assert np.isclose(X, 5.0, atol=1e-5)
+    assert np.isclose(Y, 0.0, atol=1e-5)
+    assert np.isclose(Z, 5.0, atol=1e-5)
+    assert np.isclose(np.sqrt(X**2 + Y**2 + Z**2), ray_dist, atol=1e-5)

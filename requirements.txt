@@ -3,5 +3,8 @@ cryptography==45.0.6
 doipclient==1.1.7
 pycparser==2.22
 udsoncan==1.25.0
-# Note: numpy is provided by system python3-numpy (installed via rosdep) to match
-# the NumPy 1.x ABI required by ROS 2 Humble's scipy, cv2, cv_bridge, and torch.
+ultralytics
+# Pin numpy<1.25 and setuptools<80 to preserve ROS 2 Humble ABI (scipy, cv_bridge)
+# and colcon build --symlink-install compatibility.
+numpy<1.25
+setuptools<80

@@ -2,10 +2,11 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
-from launch.conditions import IfCondition, UnlessCondition
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('cone_follower_simulation')
@@ -17,10 +18,28 @@ def generate_launch_description():
     perception_launch_path = os.path.join(perception_share, 'launch', 'simulation.launch.py')
 
     use_camera_viz = LaunchConfiguration('use_camera_viz')
+    shadow_perception = LaunchConfiguration('shadow_perception')
+
+    # Run perception in either full camera mode or shadow benchmark mode
+    run_perception_expr = PythonExpression([
+        "'", use_camera_viz, "' == 'true' or '", shadow_perception, "' == 'true'"
+    ])
+    # Run ground-truth track bridge in GT-only mode or shadow benchmark mode
+    run_gt_bridge_expr = PythonExpression([
+        "'", use_camera_viz, "' != 'true' or '", shadow_perception, "' == 'true'"
+    ])
+    # In shadow mode, isolate LocalMapNode output to /perception/local_map so GT drives the car
+    perception_map_topic = PythonExpression([
+        "'/perception/local_map' if '", shadow_perception, "' == 'true' else '/cones'"
+    ])
+    # Render shadow local map cones inside ConeValidationNode when /cones carries GT
+    show_shadow_map_cones = PythonExpression([
+        "'", shadow_perception, "' == 'true'"
+    ])
 
     rviz_config_path = PythonExpression([
-        "'", os.path.join(pkg_share, 'rviz', 'cameras.rviz'), "' if '", 
-        use_camera_viz, "' == 'true' else '", 
+        "'", os.path.join(pkg_share, 'rviz', 'cameras.rviz'), "' if ('", 
+        use_camera_viz, "' == 'true' or '", shadow_perception, "' == 'true') else '", 
         os.path.join(pkg_share, 'rviz', 'fsds_config.rviz'), "'"
     ])
 
@@ -28,16 +47,22 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_camera_viz',
             default_value='true',
-            description='Use camera-focused RViz config if true, else use default FSDS config'
+            description='Use camera perception + camera-focused RViz config if true, else use ground-truth track'
+        ),
+        DeclareLaunchArgument(
+            'shadow_perception',
+            default_value='false',
+            description='Drive on ground-truth cones while benchmarking camera perception in shadow mode'
         ),
         # FSDS ROS 2 Bridge (Including cameras)
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(bridge_launch_path)
         ),
-        # Unified Perception Node (Live Camera)
+        # Unified Perception + Local Map (Live Camera or Shadow Benchmark)
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(perception_launch_path),
-            condition=IfCondition(use_camera_viz)
+            launch_arguments={'output_cones_topic': perception_map_topic}.items(),
+            condition=IfCondition(run_perception_expr)
         ),
         # FSDS Track Bridge (Ground Truth Simulator Map)
         Node(
@@ -48,7 +73,23 @@ def generate_launch_description():
             remappings=[
                 ('/testing_only/track', '/fsds/testing_only/track')
             ],
-            condition=UnlessCondition(use_camera_viz)
+            condition=IfCondition(run_gt_bridge_expr)
+        ),
+        # Ground-Truth Cone Validation Node (active whenever camera perception runs)
+        Node(
+            package='cone_follower_simulation',
+            executable='cone_validation_node',
+            name='cone_validation_node',
+            output='screen',
+            parameters=[
+                {'raw_cones_topic': '/perception/cones'},
+                {'map_cones_topic': perception_map_topic},
+                {'gt_track_topic': '/fsds/testing_only/track'},
+                {'odom_topic': '/fsds/testing_only/odom'},
+                {'eval_max_range': 18.0},
+                {'show_map_cones': ParameterValue(show_shadow_map_cones, value_type=bool)},
+            ],
+            condition=IfCondition(run_perception_expr)
         ),
         # Centerline Generator
         Node(
@@ -82,7 +123,11 @@ def generate_launch_description():
         Node(
             package='tf2_ros',
             executable='static_transform_publisher',
-            arguments=['0', '0', '0', '0', '0', '0', 'world', 'fsds/map'],
+            arguments=[
+                '--x', '0', '--y', '0', '--z', '0',
+                '--yaw', '0', '--pitch', '0', '--roll', '0',
+                '--frame-id', 'world', '--child-frame-id', 'fsds/map'
+            ],
             output='screen',
         ),
         # RViz 2

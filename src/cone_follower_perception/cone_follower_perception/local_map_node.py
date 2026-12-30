@@ -15,15 +15,21 @@ class LocalMapNode(Node):
         # Parameters
         self.declare_parameter('vehicle_frame', 'fsds/FSCar')
         self.declare_parameter('global_frame', 'fsds/map')
-        self.declare_parameter('merge_distance', 0.5)
+        self.declare_parameter('merge_distance', 1.5)
         self.declare_parameter('prune_distance_behind', 15.0)
+        self.declare_parameter('max_map_range', 35.0)
+        self.declare_parameter('output_in_global_frame', True)
+        self.declare_parameter('min_observations', 2)
         
         self.vehicle_frame = self.get_parameter('vehicle_frame').value
         self.global_frame = self.get_parameter('global_frame').value
         self.merge_distance = self.get_parameter('merge_distance').value
         self.prune_distance_behind = self.get_parameter('prune_distance_behind').value
+        self.max_map_range = self.get_parameter('max_map_range').value
+        self.output_in_global_frame = self.get_parameter('output_in_global_frame').value
+        self.min_observations = self.get_parameter('min_observations').value
         
-        # State: Store cones in global_frame. Each entry is a dict: {'x': float, 'y': float, 'z': float, 'color': str}
+        # State: Store cones in global_frame. Each entry: {'x', 'y', 'z', 'color', 'count', 'weight'}
         self.global_cones = []
         
         # TF2 (Private Buffer, NO listener to avoid /tf conflicts)
@@ -52,10 +58,56 @@ class LocalMapNode(Node):
             Odometry,
             '/odom',
             self.odom_callback,
-            10
+            50
         )
         
-        self.get_logger().info(f'Local Map Node initialized. Odometry-based TF override.')
+        out_frame = self.global_frame if self.output_in_global_frame else self.vehicle_frame
+        self.get_logger().info(
+            f'Local Map Node initialized. Output frame: {out_frame}, '
+            f'merge_dist={self.merge_distance}m, min_obs={self.min_observations}'
+        )
+
+    @staticmethod
+    def _colors_compatible(c1: str, c2: str) -> bool:
+        return c1 == c2 or c1 == 'unknown' or c2 == 'unknown'
+
+    @staticmethod
+    def merge_cone_observation(global_cones, gx, gy, gz, color, obs_range, merge_distance):
+        """
+        Merge a single global-frame observation into global_cones using same-color
+        nearest-neighbor gating and inverse-range-squared weighting (closer readings
+        receive higher weight than distant noisy readings).
+        """
+        obs_weight = 1.0 / (max(float(obs_range), 2.0) ** 2)
+        best_cone = None
+        best_dist = merge_distance
+        for mapped_cone in global_cones:
+            if not LocalMapNode._colors_compatible(mapped_cone['color'], color):
+                continue
+            dist = math.hypot(gx - mapped_cone['x'], gy - mapped_cone['y'])
+            if dist < best_dist:
+                best_dist = dist
+                best_cone = mapped_cone
+
+        if best_cone is not None:
+            prev_w = best_cone['weight']
+            new_w = prev_w + obs_weight
+            best_cone['x'] = (best_cone['x'] * prev_w + gx * obs_weight) / new_w
+            best_cone['y'] = (best_cone['y'] * prev_w + gy * obs_weight) / new_w
+            best_cone['z'] = (best_cone['z'] * prev_w + gz * obs_weight) / new_w
+            best_cone['weight'] = min(new_w, 10.0)
+            best_cone['count'] += 1
+            if best_cone['color'] == 'unknown' and color != 'unknown':
+                best_cone['color'] = color
+        else:
+            global_cones.append({
+                'x': float(gx),
+                'y': float(gy),
+                'z': float(gz),
+                'color': color,
+                'count': 1,
+                'weight': obs_weight,
+            })
 
     def odom_callback(self, msg: Odometry):
         # Inject odometry directly into our private TF buffer
@@ -73,21 +125,46 @@ class LocalMapNode(Node):
     def cone_callback(self, msg: ConeArray):
         if not msg.cones:
             # Still publish the local map even if nothing is seen currently
-            self.publish_local_map()
+            self.publish_local_map(msg.header.stamp)
             return
+
+        has_stamp = (msg.header.stamp.sec != 0 or msg.header.stamp.nanosec != 0)
+        query_time = rclpy.time.Time.from_msg(msg.header.stamp) if has_stamp else rclpy.time.Time()
             
         try:
-            # Transform from vehicle_frame to global_frame
+            # Transform from vehicle_frame to global_frame at the exact capture timestamp
             transform_v2g = self.tf_buffer.lookup_transform(
                 self.global_frame,
                 self.vehicle_frame,
-                rclpy.time.Time()
+                query_time
             )
         except tf2_ros.TransformException as ex:
-            self.get_logger().warn(f'Could not transform {self.vehicle_frame} to {self.global_frame}: {ex}')
-            return
+            if has_stamp:
+                # Fall back to latest available transform if stamp is slightly outside cache bounds
+                try:
+                    transform_v2g = self.tf_buffer.lookup_transform(
+                        self.global_frame,
+                        self.vehicle_frame,
+                        rclpy.time.Time()
+                    )
+                    self.get_logger().warn(
+                        f'Historical TF lookup failed ({ex}); falling back to latest odom.',
+                        throttle_duration_sec=2.0
+                    )
+                except tf2_ros.TransformException as ex2:
+                    self.get_logger().warn(
+                        f'Could not transform {self.vehicle_frame} to {self.global_frame}: {ex2}',
+                        throttle_duration_sec=2.0
+                    )
+                    return
+            else:
+                self.get_logger().warn(
+                    f'Could not transform {self.vehicle_frame} to {self.global_frame}: {ex}',
+                    throttle_duration_sec=2.0
+                )
+                return
             
-        # 1. Transform incoming cones to global frame and merge
+        # 1. Transform incoming cones to global frame and merge with inverse-range weighting
         for incoming_cone in msg.cones:
             pt_veh = PointStamped()
             pt_veh.header.frame_id = self.vehicle_frame
@@ -96,41 +173,37 @@ class LocalMapNode(Node):
             pt_veh.point.z = incoming_cone.z
             
             pt_global = tf2_geometry_msgs.do_transform_point(pt_veh, transform_v2g)
-            
-            # Check for duplicates in the global map
-            is_duplicate = False
-            for mapped_cone in self.global_cones:
-                dist = math.sqrt((pt_global.point.x - mapped_cone['x'])**2 + (pt_global.point.y - mapped_cone['y'])**2)
-                if dist < self.merge_distance:
-                    is_duplicate = True
-                    # Optionally average the position to refine it over time
-                    mapped_cone['x'] = (mapped_cone['x'] + pt_global.point.x) / 2.0
-                    mapped_cone['y'] = (mapped_cone['y'] + pt_global.point.y) / 2.0
-                    break
-                    
-            if not is_duplicate:
-                self.global_cones.append({
-                    'x': pt_global.point.x,
-                    'y': pt_global.point.y,
-                    'z': pt_global.point.z,
-                    'color': incoming_cone.color
-                })
+            obs_range = math.hypot(incoming_cone.x, incoming_cone.y)
+            self.merge_cone_observation(
+                self.global_cones,
+                pt_global.point.x,
+                pt_global.point.y,
+                pt_global.point.z,
+                incoming_cone.color,
+                obs_range,
+                self.merge_distance,
+            )
                 
-        # 2. Prune old cones and publish map in vehicle frame
-        self.publish_local_map()
+        # 2. Prune old cones and publish map
+        self.publish_local_map(msg.header.stamp)
         
-    def publish_local_map(self):
+    def publish_local_map(self, stamp=None):
         try:
-            # Transform from global_frame back to vehicle_frame
+            # Transform from global_frame back to vehicle_frame for behind-vehicle pruning
             transform_g2v = self.tf_buffer.lookup_transform(
                 self.vehicle_frame,
                 self.global_frame,
                 rclpy.time.Time()
             )
-        except tf2_ros.TransformException as ex:
+        except tf2_ros.TransformException:
             return
             
         output_msg = ConeArray()
+        output_msg.header.frame_id = self.global_frame if self.output_in_global_frame else self.vehicle_frame
+        if stamp is not None and (stamp.sec != 0 or stamp.nanosec != 0):
+            output_msg.header.stamp = stamp
+        else:
+            output_msg.header.stamp = self.get_clock().now().to_msg()
         pruned_global_cones = []
         
         for mapped_cone in self.global_cones:
@@ -142,16 +215,23 @@ class LocalMapNode(Node):
             
             pt_veh = tf2_geometry_msgs.do_transform_point(pt_global, transform_g2v)
             
-            # Prune cones that are too far behind the vehicle (negative X)
-            if pt_veh.point.x < -self.prune_distance_behind:
+            # Prune cones too far behind or too far away radially
+            if pt_veh.point.x < -self.prune_distance_behind or math.hypot(pt_veh.point.x, pt_veh.point.y) > self.max_map_range:
                 continue # Do not keep this cone in memory
                 
             pruned_global_cones.append(mapped_cone)
+            if mapped_cone['count'] < self.min_observations:
+                continue
             
             out_cone = Cone()
-            out_cone.x = pt_veh.point.x
-            out_cone.y = pt_veh.point.y
-            out_cone.z = pt_veh.point.z
+            if self.output_in_global_frame:
+                out_cone.x = float(mapped_cone['x'])
+                out_cone.y = float(mapped_cone['y'])
+                out_cone.z = float(mapped_cone['z'])
+            else:
+                out_cone.x = float(pt_veh.point.x)
+                out_cone.y = float(pt_veh.point.y)
+                out_cone.z = float(pt_veh.point.z)
             out_cone.color = mapped_cone['color']
             
             output_msg.cones.append(out_cone)
@@ -167,7 +247,7 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     node.destroy_node()
-    rclpy.shutdown()
+    rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()

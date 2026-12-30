@@ -24,7 +24,8 @@ setup(
         'console_scripts': [
             'mock_track_publisher = cone_follower_simulation.mock_track_publisher:main',
             'cone_visualization_node = cone_follower_simulation.cone_visualization_node:main',
-            'fsds_track_bridge = cone_follower_simulation.fsds_track_bridge:main'
+            'fsds_track_bridge = cone_follower_simulation.fsds_track_bridge:main',
+            'cone_validation_node = cone_follower_simulation.cone_validation_node:main',
         ],
     },
 )

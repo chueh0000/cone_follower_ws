@@ -84,34 +84,45 @@ def extract_depth_roi(depth_map, bbox, roi_ratio=0.5):
     
     roi = depth_map[roi_y_min:roi_y_max, roi_x_min:roi_x_max]
     
-    # Filter out NaNs and infs
-    valid_depths = roi[np.isfinite(roi)]
+    # Filter out NaNs, infs, and non-positive invalid depth readings
+    valid_depths = roi[np.isfinite(roi) & (roi > 0.0)]
     
     if len(valid_depths) == 0:
         return np.nan
         
     # Using the 20th percentile (assuming closest points are the cone)
-    return np.percentile(valid_depths, 20)
+    return float(np.percentile(valid_depths, 20))
 
-def project_pixel_to_3d(u, v, depth, fx, fy, cx, cy):
+def project_pixel_to_3d(u, v, depth, fx, fy, cx, cy, is_perspective=False):
     """
     Projects a 2D pixel coordinate (u, v) and its depth to a 3D point (X, Y, Z).
-    Assumes standard camera frame (Z forward, X right, Y down).
+    Assumes standard camera optical frame (Z forward, X right, Y down).
     
     Args:
         u (float): x-coordinate in image.
         v (float): y-coordinate in image.
-        depth (float): Distance Z.
+        depth (float): Planar optical depth Z (when is_perspective=False) or
+            Euclidean ray distance R from camera center (when is_perspective=True,
+            as returned by AirSim/FSDS ImageType::DepthPerspective).
         fx, fy, cx, cy (float): Camera intrinsics.
+        is_perspective (bool): If True, convert ray distance R to planar Z via
+            Z = R / sqrt(1 + nx^2 + ny^2).
         
     Returns:
         tuple: (X, Y, Z)
     """
-    if np.isnan(depth) or np.isinf(depth):
+    if np.isnan(depth) or np.isinf(depth) or depth <= 0.0:
         return (np.nan, np.nan, np.nan)
         
-    x = (u - cx) * depth / fx
-    y = (v - cy) * depth / fy
-    z = depth
+    nx = (u - cx) / fx
+    ny = (v - cy) / fy
+
+    if is_perspective:
+        z = depth / np.sqrt(1.0 + nx * nx + ny * ny)
+    else:
+        z = depth
+
+    x = nx * z
+    y = ny * z
     
-    return (x, y, z)
+    return (float(x), float(y), float(z))

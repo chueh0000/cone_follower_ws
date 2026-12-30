@@ -62,5 +62,21 @@ class TestLocalMapNode(unittest.TestCase):
         # Should be averaged: (1.0 + 1.2) / 2 = 1.1
         self.assertAlmostEqual(global_cones[0]['x'], 1.1)
 
+    def test_range_weighted_same_color_merge(self):
+        from cone_follower_perception.local_map_node import LocalMapNode
+        cones = []
+        # Far noisy blue observation at 16m (x=11.0, 1m off from true 10.0)
+        LocalMapNode.merge_cone_observation(cones, 11.0, 2.0, 0.0, 'blue', obs_range=16.0, merge_distance=1.5)
+        self.assertEqual(len(cones), 1)
+        # Close accurate blue observation at 4m (x=10.0) -> 16x higher weight than 16m!
+        LocalMapNode.merge_cone_observation(cones, 10.0, 2.0, 0.0, 'blue', obs_range=4.0, merge_distance=1.5)
+        self.assertEqual(len(cones), 1)
+        self.assertEqual(cones[0]['count'], 2)
+        # Weighted avg: (11*1/256 + 10*1/16) / (1/256 + 1/16) = 171/17 = 10.0588
+        self.assertAlmostEqual(cones[0]['x'], 171.0 / 17.0, places=4)
+        # Nearby yellow cone within 1.5m must NOT merge with blue cone
+        LocalMapNode.merge_cone_observation(cones, 10.5, 2.5, 0.0, 'yellow', obs_range=5.0, merge_distance=1.5)
+        self.assertEqual(len(cones), 2)
+
 if __name__ == '__main__':
     unittest.main()

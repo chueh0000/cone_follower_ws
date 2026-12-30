@@ -13,11 +13,14 @@
 - **What it does:** Uses the simulator's internal "map" to provide perfect cone coordinates to the planner. Bypasses perception to isolate control/planning performance.
 - Demo Video: [YouTube link](https://youtu.be/IipHGM0J3D0?si=R8dTyqCfrm4ses3f) / [Google Drive link](https://drive.google.com/file/d/1FfGchQ7Cq-Om5PTYDIYxig15oGlC0ZDh/view?usp=sharing)
 
-### 3. Simulator Full Stack (Camera Perception) - *[UNDER DEVELOPMENT]*
-*Use this to test the end-to-end pipeline, including virtual camera processing and 3D localization.*
+### 3. Simulator Full Stack (Camera Perception)
+*Use this to validate virtual camera 3D cone localization against FSDS ground truth and test the end-to-end closed-loop pipeline.*
 - **Step 1 (Simulator):** `just run-fsds TrainingMap`
-- **Step 2 (Stack):** `just launch-sim true`
-- **What it does:** Enables the virtual camera stream and depth mapping. The system must detect and localize cones itself before planning a path.
+- **Step 2a (Shadow Validation — Recommended First):** `just validate-perception`
+  - Drives safely using Ground Truth cones while running `unified_perception_node` + `local_map_node` in shadow mode (`/perception/cones` and `/perception/local_map`).
+  - Runs `cone_validation_node` to report live Precision, FOV Recall, Color Accuracy, 2D RMSE, and signed vehicle-frame bias $(\Delta x, \Delta y)$, with Ground-Truth rings, error vectors, and annotated YOLO bounding boxes in RViz.
+- **Step 2b (Closed-Loop Camera Driving):** `just launch-sim true`
+  - Drives end-to-end using the virtual camera RGB + Depth stream and `LocalMapNode`, with live `cone_validation_node` overlays still active in RViz.
 
 ### 4. Real-World Perception (Camera Only)
 *Use this to validate the ZED YOLO TF node and cone localization using live or recorded data.*

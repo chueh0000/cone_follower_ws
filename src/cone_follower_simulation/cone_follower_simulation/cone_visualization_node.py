@@ -33,13 +33,21 @@ class ConeVisualizationNode(Node):
 
     def cone_callback(self, msg: ConeArray):
         marker_array = MarkerArray()
+
+        clear_marker = Marker()
+        clear_marker.header.frame_id = 'fsds/map'
+        clear_marker.header.stamp = self.get_clock().now().to_msg()
+        clear_marker.ns = 'cones'
+        clear_marker.id = 0
+        clear_marker.action = Marker.DELETEALL
+        marker_array.markers.append(clear_marker)
         
         for i, cone in enumerate(msg.cones):
             marker = Marker()
             marker.header.frame_id = 'fsds/map'
             marker.header.stamp = self.get_clock().now().to_msg()
             marker.ns = 'cones'
-            marker.id = i
+            marker.id = i + 1
             marker.type = Marker.CYLINDER
             marker.action = Marker.ADD
             

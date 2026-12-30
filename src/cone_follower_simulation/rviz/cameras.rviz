@@ -79,6 +79,24 @@ Visualization Manager:
       Topic:
         Value: /control_debug_markers
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Cone Validation
+      Namespaces:
+        error_vectors: true
+        gt_cones: true
+        raw_cones: true
+        shadow_map_cones: true
+        val_hud: true
+      Topic:
+        Value: /cone_validation_markers
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Enabled: true
+      Name: YOLO Debug
+      Topic:
+        Value: /perception/debug_image
+      Value: true
     - Class: rviz_default_plugins/Image
       Enabled: true
       Name: Cam1
@@ -98,7 +116,7 @@ Visualization Manager:
       Value: true
   Enabled: true
   Global Options:
-    Background Color: 48; 48; 48
+    Background Color: 36; 36; 36
     Fixed Frame: world
     Frame Rate: 30
   Name: root
@@ -114,10 +132,16 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz_default_plugins/Orbit
-      Distance: 10
+      Distance: 35
+      Focal Point:
+        X: 10
+        Y: 5
+        Z: 0
       Name: Current View
+      Pitch: 0.95
       Target Frame: <Fixed Frame>
       Value: Orbit (rviz)
+      Yaw: -1.57
 Window Geometry:
   Displays:
     collapsed: false
