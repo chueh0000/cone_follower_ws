@@ -74,9 +74,41 @@ class TestLocalMapNode(unittest.TestCase):
         self.assertEqual(cones[0]['count'], 2)
         # Weighted avg: (11*1/256 + 10*1/16) / (1/256 + 1/16) = 171/17 = 10.0588
         self.assertAlmostEqual(cones[0]['x'], 171.0 / 17.0, places=4)
-        # Nearby yellow cone within 1.5m must NOT merge with blue cone
+        # Nearby yellow cone beyond same_cone_radius (0.66m > 0.6m) must NOT merge with blue cone
         LocalMapNode.merge_cone_observation(cones, 10.5, 2.5, 0.0, 'yellow', obs_range=5.0, merge_distance=1.5)
         self.assertEqual(len(cones), 2)
+
+    def test_same_cone_color_flicker_voting(self):
+        from cone_follower_perception.local_map_node import LocalMapNode
+        cones = []
+        # Left start/finish orange gate cone observed steadily 5 times at ~6-8m
+        for r in (8.0, 7.5, 7.0, 6.5, 6.0):
+            LocalMapNode.merge_cone_observation(
+                cones, 6.25, 1.44, 0.0, 'orange', obs_range=r, merge_distance=1.5, same_cone_radius=0.6
+            )
+        self.assertEqual(len(cones), 1)
+        self.assertEqual(cones[0]['color'], 'orange')
+
+        # 2-frame YOLO color flicker classifying the same physical cone as yellow (0.08m away)
+        for _ in range(2):
+            LocalMapNode.merge_cone_observation(
+                cones, 6.20, 1.50, 0.0, 'yellow', obs_range=5.5, merge_distance=1.5, same_cone_radius=0.6
+            )
+        # Must NOT spawn a duplicate yellow cone, and orange keeps majority weight
+        self.assertEqual(len(cones), 1)
+        self.assertEqual(cones[0]['color'], 'orange')
+        self.assertEqual(cones[0]['count'], 7)
+
+        # Far initial misclassification (16m yellow) should be corrected by closer blue readings (5m)
+        cones2 = []
+        LocalMapNode.merge_cone_observation(
+            cones2, 20.0, 2.0, 0.0, 'yellow', obs_range=16.0, merge_distance=1.5, same_cone_radius=0.6
+        )
+        LocalMapNode.merge_cone_observation(
+            cones2, 20.1, 2.0, 0.0, 'blue', obs_range=5.0, merge_distance=1.5, same_cone_radius=0.6
+        )
+        self.assertEqual(len(cones2), 1)
+        self.assertEqual(cones2[0]['color'], 'blue')
 
 if __name__ == '__main__':
     unittest.main()

@@ -16,6 +16,7 @@ class LocalMapNode(Node):
         self.declare_parameter('vehicle_frame', 'fsds/FSCar')
         self.declare_parameter('global_frame', 'fsds/map')
         self.declare_parameter('merge_distance', 1.5)
+        self.declare_parameter('same_cone_radius', 0.6)
         self.declare_parameter('prune_distance_behind', 15.0)
         self.declare_parameter('max_map_range', 35.0)
         self.declare_parameter('output_in_global_frame', True)
@@ -24,12 +25,13 @@ class LocalMapNode(Node):
         self.vehicle_frame = self.get_parameter('vehicle_frame').value
         self.global_frame = self.get_parameter('global_frame').value
         self.merge_distance = self.get_parameter('merge_distance').value
+        self.same_cone_radius = float(self.get_parameter('same_cone_radius').value)
         self.prune_distance_behind = self.get_parameter('prune_distance_behind').value
         self.max_map_range = self.get_parameter('max_map_range').value
         self.output_in_global_frame = self.get_parameter('output_in_global_frame').value
         self.min_observations = self.get_parameter('min_observations').value
         
-        # State: Store cones in global_frame. Each entry: {'x', 'y', 'z', 'color', 'count', 'weight'}
+        # State: Store cones in global_frame. Each entry: {'x', 'y', 'z', 'color', 'color_weights', 'count', 'weight'}
         self.global_cones = []
         
         # TF2 (Private Buffer, NO listener to avoid /tf conflicts)
@@ -64,7 +66,8 @@ class LocalMapNode(Node):
         out_frame = self.global_frame if self.output_in_global_frame else self.vehicle_frame
         self.get_logger().info(
             f'Local Map Node initialized. Output frame: {out_frame}, '
-            f'merge_dist={self.merge_distance}m, min_obs={self.min_observations}'
+            f'merge_dist={self.merge_distance}m, same_cone_radius={self.same_cone_radius}m, '
+            f'min_obs={self.min_observations}'
         )
 
     @staticmethod
@@ -72,22 +75,41 @@ class LocalMapNode(Node):
         return c1 == c2 or c1 == 'unknown' or c2 == 'unknown'
 
     @staticmethod
-    def merge_cone_observation(global_cones, gx, gy, gz, color, obs_range, merge_distance):
+    def merge_cone_observation(
+        global_cones,
+        gx,
+        gy,
+        gz,
+        color,
+        obs_range,
+        merge_distance,
+        same_cone_radius=0.6,
+    ):
         """
-        Merge a single global-frame observation into global_cones using same-color
-        nearest-neighbor gating and inverse-range-squared weighting (closer readings
-        receive higher weight than distant noisy readings).
+        Merge a single global-frame observation into global_cones using inverse-range-squared
+        weighting (closer readings receive higher weight than distant noisy readings).
+
+        Within same_cone_radius, observations merge regardless of color using weighted color
+        voting so brief YOLO color flickers (e.g., an orange gate cone flickering yellow)
+        cannot spawn a duplicate wrong-color ghost cone at the same physical location.
+        Between same_cone_radius and merge_distance, only color-compatible cones merge.
         """
         obs_weight = 1.0 / (max(float(obs_range), 2.0) ** 2)
-        best_cone = None
-        best_dist = merge_distance
+        best_any_cone = None
+        best_any_dist = same_cone_radius
+        best_compat_cone = None
+        best_compat_dist = merge_distance
+
         for mapped_cone in global_cones:
-            if not LocalMapNode._colors_compatible(mapped_cone['color'], color):
-                continue
             dist = math.hypot(gx - mapped_cone['x'], gy - mapped_cone['y'])
-            if dist < best_dist:
-                best_dist = dist
-                best_cone = mapped_cone
+            if dist < best_any_dist:
+                best_any_dist = dist
+                best_any_cone = mapped_cone
+            if LocalMapNode._colors_compatible(mapped_cone['color'], color) and dist < best_compat_dist:
+                best_compat_dist = dist
+                best_compat_cone = mapped_cone
+
+        best_cone = best_any_cone if best_any_cone is not None else best_compat_cone
 
         if best_cone is not None:
             prev_w = best_cone['weight']
@@ -97,14 +119,22 @@ class LocalMapNode(Node):
             best_cone['z'] = (best_cone['z'] * prev_w + gz * obs_weight) / new_w
             best_cone['weight'] = min(new_w, 10.0)
             best_cone['count'] += 1
-            if best_cone['color'] == 'unknown' and color != 'unknown':
-                best_cone['color'] = color
+
+            color_weights = best_cone.setdefault(
+                'color_weights',
+                {best_cone['color']: prev_w} if best_cone['color'] != 'unknown' else {},
+            )
+            if color != 'unknown':
+                color_weights[color] = min(color_weights.get(color, 0.0) + obs_weight, 10.0)
+            if color_weights:
+                best_cone['color'] = max(color_weights.items(), key=lambda kv: kv[1])[0]
         else:
             global_cones.append({
                 'x': float(gx),
                 'y': float(gy),
                 'z': float(gz),
                 'color': color,
+                'color_weights': ({color: obs_weight} if color != 'unknown' else {}),
                 'count': 1,
                 'weight': obs_weight,
             })
@@ -182,6 +212,7 @@ class LocalMapNode(Node):
                 incoming_cone.color,
                 obs_range,
                 self.merge_distance,
+                self.same_cone_radius,
             )
                 
         # 2. Prune old cones and publish map
