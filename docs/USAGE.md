@@ -2,8 +2,9 @@
 
 ### 1. Mock Track Evaluation (Centerline Only)
 *Use this to test the Delaunay triangulation and path smoothing logic without the simulator or camera.*
-- **Command:** `just run-simulation`
-- **What it does:** Publishes a static set of 3D cone points. You should also run `just run-planning` and `just run-viz` to see the generated centerline in RViz.
+- **Command (All-in-one):** `just launch-mock` *(pass `just launch-mock false` to run headless without RViz)*
+- **Command (Individual Terminals):** Run `just run-simulation`, `just run-planning`, and `just run-viz` in separate terminals.
+- **What it does:** Publishes a static set of 3D curved-track cone points along with a mock vehicle pose, generates the centerline via Delaunay triangulation, and opens RViz with the cones and generated centerline pre-configured.
 
 ### 2. Simulator Driving (Ground Truth Cones)
 *Use this to evaluate the Adaptive Pure Pursuit controller and path planning in a closed-loop environment.*

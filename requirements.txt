@@ -3,4 +3,5 @@ cryptography==45.0.6
 doipclient==1.1.7
 pycparser==2.22
 udsoncan==1.25.0
-numpy==2.2.3
+# Note: numpy is provided by system python3-numpy (installed via rosdep) to match
+# the NumPy 1.x ABI required by ROS 2 Humble's scipy, cv2, cv_bridge, and torch.

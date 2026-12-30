@@ -93,15 +93,26 @@ run-planning:
 run-control:
     {{ros_env}} ros2 run cone_follower_control pure_pursuit_node
 
-# Run visualization nodes (TF and Markers)
+# Run visualization nodes (TF, Markers, and RViz)
 run-viz:
-    {{ros_env}} (ros2 run tf2_ros static_transform_publisher 0 0 0 0 0 0 world fsds/map & ros2 run cone_follower_simulation cone_visualization_node)
+    {{ros_env}} { \
+        ros2 run tf2_ros static_transform_publisher --x 0 --y 0 --z 0 --yaw 0 --pitch 0 --roll 0 --frame-id world --child-frame-id fsds/map & \
+        TF_PID=$!; \
+        ros2 run cone_follower_simulation cone_visualization_node & \
+        VIZ_PID=$!; \
+        trap 'kill $TF_PID $VIZ_PID 2>/dev/null || true' EXIT INT TERM; \
+        rviz2 -d src/cone_follower_simulation/rviz/fsds_config.rviz; \
+    }
 
 # Run camera-focused RViz
 run-viz-cameras:
     {{ros_env}} rviz2 -d src/cone_follower_simulation/rviz/cameras.rviz
 
 # --- Launchers ---
+
+# Launch mock track evaluation stack (centerline only)
+launch-mock viz="true":
+    {{ros_env}} ros2 launch cone_follower_simulation mock_track.launch.py use_rviz:={{viz}}
 
 # Launch simulation stack
 launch-sim viz="true":

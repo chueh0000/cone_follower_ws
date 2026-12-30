@@ -10,7 +10,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/fsds_simulation.launch.py']),
+        ('share/' + package_name + '/launch', ['launch/fsds_simulation.launch.py', 'launch/mock_track.launch.py']),
         ('share/' + package_name + '/rviz', ['rviz/fsds_config.rviz', 'rviz/cameras.rviz', 'rviz/zed_perception.rviz']),
     ],
     install_requires=['setuptools'],
