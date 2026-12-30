@@ -1,12 +1,28 @@
+import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from cone_follower_msgs.msg import ConeArray
+from geometry_msgs.msg import TransformStamped
+from nav_msgs.msg import Odometry
+from tf2_ros import TransformBroadcaster
 from visualization_msgs.msg import Marker, MarkerArray
 
 class ConeVisualizationNode(Node):
     def __init__(self):
         super().__init__('cone_visualization_node')
+
+        # Optional odom -> TF relay for simulators (e.g., FSDS) that publish vehicle
+        # odometry without broadcasting map -> vehicle TF on /tf.
+        self.declare_parameter('publish_odom_tf', False)
+        self.declare_parameter('odom_topic', '/fsds/testing_only/odom')
+        self.declare_parameter('tf_parent_frame', '')
+        self.declare_parameter('tf_child_frame', '')
+
+        self.publish_odom_tf = bool(self.get_parameter('publish_odom_tf').value)
+        self.odom_topic = str(self.get_parameter('odom_topic').value)
+        self.tf_parent_frame = str(self.get_parameter('tf_parent_frame').value)
+        self.tf_child_frame = str(self.get_parameter('tf_child_frame').value)
         
         # QoS Profile: Must match the publisher (Transient Local)
         qos_profile = QoSProfile(
@@ -28,8 +44,64 @@ class ConeVisualizationNode(Node):
             '/cone_markers', 
             qos_profile
         )
+
+        self.tf_broadcaster = None
+        self.odom_sub = None
+        if self.publish_odom_tf:
+            self.tf_broadcaster = TransformBroadcaster(self)
+            self.odom_sub = self.create_subscription(
+                Odometry,
+                self.odom_topic,
+                self.odom_callback,
+                10
+            )
+            self.get_logger().info(
+                f'Broadcasting vehicle TF from {self.odom_topic}'
+            )
         
         self.get_logger().info('Cone Visualization Node has been started.')
+
+    @staticmethod
+    def odom_to_transform(
+        msg: Odometry,
+        parent_frame_override: str = '',
+        child_frame_override: str = '',
+        fallback_stamp=None,
+    ) -> TransformStamped:
+        t = TransformStamped()
+        if msg.header.stamp.sec != 0 or msg.header.stamp.nanosec != 0:
+            t.header.stamp = msg.header.stamp
+        elif fallback_stamp is not None:
+            t.header.stamp = fallback_stamp
+
+        parent = parent_frame_override.lstrip('/') if parent_frame_override else msg.header.frame_id.lstrip('/')
+        child = child_frame_override.lstrip('/') if child_frame_override else msg.child_frame_id.lstrip('/')
+        t.header.frame_id = parent or 'fsds/map'
+        t.child_frame_id = child or 'fsds/FSCar'
+
+        t.transform.translation.x = float(msg.pose.pose.position.x)
+        t.transform.translation.y = float(msg.pose.pose.position.y)
+        t.transform.translation.z = float(msg.pose.pose.position.z)
+
+        q = msg.pose.pose.orientation
+        norm = math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        if norm > 1e-6:
+            t.transform.rotation.x = float(q.x / norm)
+            t.transform.rotation.y = float(q.y / norm)
+            t.transform.rotation.z = float(q.z / norm)
+            t.transform.rotation.w = float(q.w / norm)
+        else:
+            t.transform.rotation.w = 1.0
+        return t
+
+    def odom_callback(self, msg: Odometry):
+        transform = self.odom_to_transform(
+            msg,
+            parent_frame_override=self.tf_parent_frame,
+            child_frame_override=self.tf_child_frame,
+            fallback_stamp=self.get_clock().now().to_msg(),
+        )
+        self.tf_broadcaster.sendTransform(transform)
 
     def cone_callback(self, msg: ConeArray):
         marker_array = MarkerArray()

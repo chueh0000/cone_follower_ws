@@ -112,12 +112,16 @@ def generate_launch_description():
                 ('/control_command', '/fsds/control_command')
             ]
         ),
-        # Visualization Node
+        # Visualization Node (Cone Markers + Vehicle TF from FSDS Odom)
         Node(
             package='cone_follower_simulation',
             executable='cone_visualization_node',
             name='cone_visualization_node',
             output='screen',
+            parameters=[
+                {'publish_odom_tf': True},
+                {'odom_topic': '/fsds/testing_only/odom'},
+            ],
         ),
         # Static Transform Publisher (world -> fsds/map)
         Node(

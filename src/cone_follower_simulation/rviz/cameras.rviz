@@ -10,6 +10,11 @@ Panels:
         - /Depth1
       Splitter Ratio: 0.5
     Tree Height: 557
+  - Class: rviz_common/Views
+    Expanded:
+      - /Current View1
+    Name: Views
+    Splitter Ratio: 0.5
 Visualization Manager:
   Class: ""
   Displays:
@@ -24,7 +29,11 @@ Visualization Manager:
       Value: true
     - Class: rviz_default_plugins/TF
       Enabled: true
+      Marker Scale: 0.6
       Name: TF
+      Show Arrows: false
+      Show Axes: true
+      Show Names: false
       Value: true
     - Class: rviz_default_plugins/MarkerArray
       Enabled: true
@@ -131,21 +140,61 @@ Visualization Manager:
   Value: true
   Views:
     Current:
-      Class: rviz_default_plugins/Orbit
-      Distance: 35
+      Class: rviz_default_plugins/ThirdPersonFollower
+      Distance: 20
       Focal Point:
-        X: 10
-        Y: 5
+        X: 4
+        Y: 0
         Z: 0
       Name: Current View
-      Pitch: 0.95
-      Target Frame: <Fixed Frame>
-      Value: Orbit (rviz)
-      Yaw: -1.57
+      Near Clip Distance: 0.01
+      Pitch: 0.65
+      Target Frame: fsds/FSCar
+      Value: ThirdPersonFollower (rviz)
+      Yaw: 3.14159
+    Saved:
+      - Class: rviz_default_plugins/ThirdPersonFollower
+        Distance: 20
+        Focal Point:
+          X: 4
+          Y: 0
+          Z: 0
+        Name: Chase Cam (Car)
+        Near Clip Distance: 0.01
+        Pitch: 0.65
+        Target Frame: fsds/FSCar
+        Value: ThirdPersonFollower (rviz)
+        Yaw: 3.14159
+      - Class: rviz_default_plugins/Orbit
+        Distance: 25
+        Focal Point:
+          X: 0
+          Y: 0
+          Z: 0
+        Name: Follow Top-Down (Car)
+        Near Clip Distance: 0.01
+        Pitch: 1.05
+        Target Frame: fsds/FSCar
+        Value: Orbit (rviz)
+        Yaw: -1.57
+      - Class: rviz_default_plugins/Orbit
+        Distance: 35
+        Focal Point:
+          X: 10
+          Y: 5
+          Z: 0
+        Name: Track Overview
+        Near Clip Distance: 0.01
+        Pitch: 0.95
+        Target Frame: <Fixed Frame>
+        Value: Orbit (rviz)
+        Yaw: -1.57
 Window Geometry:
   Displays:
     collapsed: false
   Height: 846
+  Views:
+    collapsed: false
   Width: 1200
   X: 60
   Y: 60

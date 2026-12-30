@@ -101,7 +101,7 @@ run-viz:
     {{ros_env}} { \
         ros2 run tf2_ros static_transform_publisher --x 0 --y 0 --z 0 --yaw 0 --pitch 0 --roll 0 --frame-id world --child-frame-id fsds/map & \
         TF_PID=$!; \
-        ros2 run cone_follower_simulation cone_visualization_node & \
+        ros2 run cone_follower_simulation cone_visualization_node --ros-args -p publish_odom_tf:=true & \
         VIZ_PID=$!; \
         trap 'kill $TF_PID $VIZ_PID 2>/dev/null || true' EXIT INT TERM; \
         rviz2 -d src/cone_follower_simulation/rviz/fsds_config.rviz; \
